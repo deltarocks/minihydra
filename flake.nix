@@ -1,0 +1,104 @@
+{
+  description = "Nix crates and the minihydra build scheduler";
+
+  inputs = {
+    nixpkgs.url = "github:nixos/nixpkgs/release-26.05";
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    flake-parts = {
+      url = "github:hercules-ci/flake-parts";
+      inputs.nixpkgs-lib.follows = "nixpkgs";
+    };
+    crane.url = "github:ipetkov/crane";
+    shelly.url = "github:CertainLach/shelly";
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    # DeterminateSystem's nix fork is controversial, but I don't mind it,
+    # and it has lazy-trees support which is useful for fleet.
+    nix = {
+      url = "github:deltarocks/nix/fleet";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-parts.follows = "flake-parts";
+    };
+  };
+  outputs =
+    inputs:
+    let
+      nixComponentsOverlay = final: prev: {
+        inherit (inputs.nix.overlays.internal final prev) nixComponents2 nixDependencies2;
+        nixComponents2Static = final.nixComponents2.overrideScope (
+          _: _: {
+            withStaticArchives = true;
+          }
+        );
+      };
+    in
+    inputs.flake-parts.lib.mkFlake
+      {
+        inherit inputs;
+      }
+      {
+        imports = [ inputs.shelly.flakeModule ];
+        flake = {
+          overlays.nixComponents = nixComponentsOverlay;
+
+          # Used to test nix-eval bindings
+          testData = {
+            testObj = {
+              v = "Hello";
+            };
+            testString = "hello";
+            testPrimop = op: "PREFIX_" + (op "body" "_SUFFIX");
+          };
+        };
+        systems = [
+          "x86_64-linux"
+          "aarch64-linux"
+        ];
+        perSystem =
+          {
+            system,
+            pkgs,
+            inputs',
+            ...
+          }:
+          let
+            rust = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
+              enableLibsecret = false;
+            };
+            craneLib = (inputs.crane.mkLib pkgs).overrideToolchain rust;
+            treefmt = (inputs.treefmt-nix.lib.evalModule pkgs ./treefmt.nix).config.build;
+          in
+          {
+            _module.args.pkgs = import inputs.nixpkgs {
+              inherit system;
+              overlays = [
+                inputs.rust-overlay.overlays.default
+                nixComponentsOverlay
+              ];
+            };
+            checks.formatting = treefmt.check inputs.self;
+            shelly.shells.default = {
+              factory = craneLib.devShell;
+              packages = with pkgs; [
+                rust
+
+                pkg-config
+                openssl
+                rustPlatform.bindgenHook
+                nixComponents2Static.nix-expr-c
+                nixComponents2Static.nix-flake-c
+                nixComponents2Static.nix-fetchers-c
+                nixComponents2Static.nix-store-c
+                inputs'.nix.packages.nix
+              ];
+              environment.PROTOC = "${pkgs.protobuf}/bin/protoc";
+            };
+            formatter = treefmt.wrapper;
+          };
+      };
+}

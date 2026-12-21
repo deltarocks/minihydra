@@ -1,0 +1,346 @@
+import("specializer:bytes", bool, u64le, i64le);
+import("specializer:protodef", container, union, array, buffer, pstring, option);
+import("specializer:generic", padded_to, throw);
+
+output() {
+	repr(rust::default) {
+		codec(bytes) {
+			def(word);
+			def(text);
+			def(texts);
+			def(blob);
+			def(Stderr);
+			def(BuildResult);
+			def(KeyedBuildResults);
+			def(PathInfo);
+			def(KeyedPathInfos);
+			def(Found);
+			def(Missing);
+			def(OutputMap);
+			def(Trust);
+			def(Request);
+			def(Derivation);
+		};
+	};
+};
+
+@display("expected a boolean, got {value}")
+error(InvalidBool) {
+	field(value) => u64le;
+};
+
+@display("invalid optional tag {tag}")
+error(InvalidOptional) {
+	field(tag) => u64le;
+};
+
+@display("unknown build status {status}")
+error(UnknownBuildStatus) {
+	field(status) => u64le;
+};
+
+@display("unsupported field type {kind}")
+error(UnsupportedField) {
+	field(kind) => u64le;
+};
+
+@display("unknown message type {kind}")
+error(UnknownMessage) {
+	field(kind) => u64le;
+};
+
+@display("daemon asked for data, which is only used by unsupported operations")
+error(DataRequested) {};
+
+@display("positions of errors and traces are not supported")
+error(PositionUnsupported) {};
+
+@display("expected an Error value, got {kind}")
+error(NotAnError) {
+	field(kind) => text;
+};
+
+@display("invalid trusted status {status}")
+error(InvalidTrust) {
+	field(status) => u64le;
+};
+
+def(word) => u64le;
+
+def(blob) => padded_to(multiple: 8) => buffer(Count: u64le);
+
+def(text) => padded_to(multiple: 8) => pstring(Count: u64le);
+
+def(texts) => array(Count: u64le) => text;
+
+def(flag) => union(Tag: u64le) {
+	variant(no, match: 0);
+	variant(yes, match: 1);
+	default => throw(InvalidBool(value: ../$tag));
+};
+
+def(OldError) => container {
+	field(message) => blob;
+	field(status) => u64le;
+};
+
+def(NoPosition) => union(Tag: u64le) {
+	variant(none, match: 0);
+	default => throw(PositionUnsupported);
+};
+
+def(Trace) => container {
+	field(position) => NoPosition;
+	field(message) => blob;
+};
+
+def(ErrorValue) => container {
+	field(level) => u64le;
+	field(name) => blob;
+	field(message) => blob;
+	field(position) => NoPosition;
+	field(traces) => array(Count: u64le) => Trace;
+};
+
+def(NewError) => union(Tag: text) {
+	variant(error, match: "Error") => ErrorValue;
+	default => throw(NotAnError(kind: ../$tag));
+};
+
+def(ErrorBody) {
+	argument(old) => bool;
+} => union(tag: ./$old) {
+	variant(old, match: true) => OldError;
+	variant(new, match: false) => NewError;
+};
+
+def(DaemonError) {
+	argument(minor) => u64le;
+} => ErrorBody(old: ./$minor < 26);
+
+def(Field) => union(Tag: u64le) {
+	variant(int, match: 0) => u64le;
+	variant(string, match: 1) => blob;
+	default => throw(UnsupportedField(kind: ../$tag));
+};
+
+def(Fields) => array(Count: u64le) => Field;
+
+def(StartActivity) => container {
+	field(id) => u64le;
+	field(level) => u64le;
+	field(activity) => u64le;
+	field(text) => blob;
+	field(fields) => Fields;
+	field(parent) => u64le;
+};
+
+def(ActivityResult) => container {
+	field(id) => u64le;
+	field(result) => u64le;
+	field(fields) => Fields;
+};
+
+def(Stderr) {
+	argument(minor) => u64le;
+} => union(Tag: u64le) {
+	variant(last, match: 0x616c7473);
+	variant(error, match: 0x63787470) => DaemonError(minor: ../$minor);
+	variant(next, match: 0x6f6c6d67) => blob;
+	variant(start_activity, match: 0x53545254) => StartActivity;
+	variant(stop_activity, match: 0x53544f50) => u64le;
+	variant(result, match: 0x52534c54) => ActivityResult;
+	variant(write, match: 0x64617416) => blob;
+	variant(read, match: 0x64617461) => throw(DataRequested);
+	default => throw(UnknownMessage(kind: ../$tag));
+};
+
+def(BuildStatus) => union(Tag: u64le) {
+	variant(built, match: 0);
+	variant(substituted, match: 1);
+	variant(already_valid, match: 2);
+	variant(permanent_failure, match: 3);
+	variant(input_rejected, match: 4);
+	variant(output_rejected, match: 5);
+	variant(transient_failure, match: 6);
+	variant(cached_failure, match: 7);
+	variant(timed_out, match: 8);
+	variant(misc_failure, match: 9);
+	variant(dependency_failed, match: 10);
+	variant(log_limit_exceeded, match: 11);
+	variant(not_deterministic, match: 12);
+	variant(resolves_to_already_valid, match: 13);
+	variant(no_substituters, match: 14);
+	variant(hash_mismatch, match: 15);
+	variant(cancelled, match: 16);
+	default => throw(UnknownBuildStatus(status: ../$tag));
+};
+
+def(OptionalMicros) => union(Tag: u64le) {
+	variant(none, match: 0);
+	variant(some, match: 1) => i64le;
+	default => throw(InvalidOptional(tag: ../$tag));
+};
+
+def(Timing) => container {
+	field(times_built) => u64le;
+	field(is_non_deterministic) => u64le;
+	field(start_time) => u64le;
+	field(stop_time) => u64le;
+};
+
+def(CpuTimes) => container {
+	field(user) => OptionalMicros;
+	field(system) => OptionalMicros;
+};
+
+def(Realisation) => container {
+	field(id) => text;
+	field(realisation) => text;
+};
+
+def(Realisations) => array(Count: u64le) => Realisation;
+
+def(BuildResult) {
+	argument(minor) => u64le;
+} => container {
+	field(status) => BuildStatus;
+	field(error_msg) => blob;
+	field(timing) => option(present: ../$minor >= 29) => Timing;
+	field(cpu) => option(present: ../$minor >= 37) => CpuTimes;
+	field(built_outputs) => option(present: ../$minor >= 28) => Realisations;
+};
+
+def(KeyedBuildResult) {
+	argument(minor) => u64le;
+} => container {
+	field(path) => text;
+	field(result) => BuildResult(minor: ../$minor);
+};
+
+def(KeyedBuildResults) {
+	argument(minor) => u64le;
+} => array(Count: u64le) => KeyedBuildResult(minor: ../$minor);
+
+def(PathInfo) => container {
+	field(deriver) => text;
+	field(nar_hash) => text;
+	field(references) => texts;
+	field(registration_time) => u64le;
+	field(nar_size) => u64le;
+	field(ultimate) => flag;
+	field(sigs) => texts;
+	field(ca) => text;
+};
+
+def(Found) => union(Tag: u64le) {
+	variant(missing, match: 0);
+	default => PathInfo;
+};
+
+def(KeyedPathInfo) => container {
+	field(path) => text;
+	field(info) => PathInfo;
+};
+
+def(KeyedPathInfos) => array(Count: u64le) => KeyedPathInfo;
+
+def(Missing) => container {
+	field(will_build) => texts;
+	field(will_substitute) => texts;
+	field(unknown) => texts;
+	field(download_size) => u64le;
+	field(nar_size) => u64le;
+};
+
+def(OutputPath) => container {
+	field(name) => text;
+	field(path) => text;
+};
+
+def(OutputMap) => array(Count: u64le) => OutputPath;
+
+def(Trust) => union(Tag: u64le) {
+	variant(unknown, match: 0);
+	variant(trusted, match: 1);
+	variant(not_trusted, match: 2);
+	default => throw(InvalidTrust(status: ../$tag));
+};
+
+def(Pair) => container {
+	field(key) => text;
+	field(value) => text;
+};
+
+def(Pairs) => array(Count: u64le) => Pair;
+
+def(DerivationOutput) => container {
+	field(name) => text;
+	field(path) => text;
+	field(method_algo) => text;
+	field(hash) => text;
+};
+
+def(Derivation) => container {
+	field(outputs) => array(Count: u64le) => DerivationOutput;
+	field(input_srcs) => texts;
+	field(platform) => text;
+	field(builder) => text;
+	field(args) => texts;
+	field(env) => Pairs;
+};
+
+def(SetOptions) => container {
+	field(words) => array(count: 12) => u64le;
+	field(overrides) => Pairs;
+};
+
+def(QueryValidPaths) {
+	argument(minor) => u64le;
+} => container {
+	field(paths) => texts;
+	field(substitute) => option(present: ../$minor >= 27) => u64le;
+};
+
+def(BuildDerivation) => container {
+	field(path) => text;
+	field(derivation) => Derivation;
+	field(mode) => u64le;
+};
+
+def(AddToStoreNar) => container {
+	field(path) => text;
+	field(deriver) => text;
+	field(nar_hash) => text;
+	field(references) => texts;
+	field(registration_time) => u64le;
+	field(nar_size) => u64le;
+	field(ultimate) => u64le;
+	field(sigs) => texts;
+	field(ca) => text;
+	field(repair) => u64le;
+	field(dont_check_sigs) => u64le;
+};
+
+def(BuildPaths) => container {
+	field(paths) => texts;
+	field(mode) => u64le;
+};
+
+def(Request) {
+	argument(minor) => u64le;
+} => union(Tag: u64le) {
+	variant(add_temp_root, match: 11) => text;
+	variant(set_options, match: 19) => SetOptions;
+	variant(query_path_info, match: 26) => text;
+	variant(query_valid_paths, match: 31) => QueryValidPaths(minor: ../$minor);
+	variant(build_derivation, match: 36) => BuildDerivation;
+	variant(nar_from_path, match: 38) => text;
+	variant(add_to_store_nar, match: 39) => AddToStoreNar;
+	variant(query_missing, match: 40) => texts;
+	variant(query_derivation_output_map, match: 41) => text;
+	variant(build_paths_with_results, match: 46) => BuildPaths;
+	variant(query_active_builds, match: 48);
+	variant(add_temp_roots, match: 49) => texts;
+	variant(query_path_infos, match: 50) => texts;
+};

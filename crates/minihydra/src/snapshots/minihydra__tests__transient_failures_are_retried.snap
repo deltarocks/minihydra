@@ -1,0 +1,12 @@
+---
+source: crates/minihydra/src/tests.rs
+expression: summarize(&events.take())
+---
+[
+    "planned builds=1 closure=1",
+    "started a on b0",
+    "retrying a 1/2: a failed on b0 (MiscFailure): connection reset by peer",
+    "started a on b0",
+    "progress 1/1 built=0",
+    "finished a on b0",
+]

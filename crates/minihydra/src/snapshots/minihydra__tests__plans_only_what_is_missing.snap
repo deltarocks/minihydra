@@ -1,0 +1,13 @@
+---
+source: crates/minihydra/src/tests.rs
+expression: summarize(&events.take())
+---
+[
+    "planned builds=2 closure=3",
+    "started b on b1",
+    "progress 1/2 built=0",
+    "finished b on b1",
+    "started a on b1",
+    "progress 2/2 built=1",
+    "finished a on b1",
+]

@@ -1,0 +1,14 @@
+[package]
+name = "nix-drv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+nix-store-path.workspace = true
+
+anyhow.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

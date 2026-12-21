@@ -1,0 +1,16 @@
+---
+source: crates/minihydra/src/tests.rs
+expression: lines
+---
+[
+    "failed a: a failed on b0 (PermanentFailure): builder failed with exit code 1",
+    "finished b-2.0 on b0",
+    "finished d on b0",
+    "planned builds=3 closure=3",
+    "progress 1/3 built=0",
+    "progress 2/3 built=1",
+    "progress 3/3 built=2",
+    "started a on b0",
+    "started b-2.0 on b0",
+    "started d on b0",
+]

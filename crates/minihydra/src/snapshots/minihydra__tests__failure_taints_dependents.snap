@@ -1,0 +1,14 @@
+---
+source: crates/minihydra/src/tests.rs
+expression: summarize(&events.take())
+---
+[
+    "planned builds=3 closure=3",
+    "started c on b0",
+    "progress 1/3 built=0",
+    "failed c: c failed on b0 (PermanentFailure): builder failed with exit code 1",
+    "cancelled b because of /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-c.drv",
+    "progress 2/3 built=0",
+    "cancelled a because of /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-c.drv",
+    "progress 3/3 built=0",
+]

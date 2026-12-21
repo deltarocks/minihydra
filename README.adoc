@@ -1,0 +1,21 @@
+= minihydra
+
+The Nix crates fleet and its CI build on, and minihydra, the scheduler that
+builds derivation graphs on local and remote stores.
+
+* `nix-store-path`, `nix-drv`, `nix-daemon`: store paths, derivations and the
+  daemon protocol.
+* `nix-store`, `nix-eval`: bindings to libnixstore and the evaluator, linked
+  statically from the `nix` input (`overlays.nixComponents`).
+* `nix-remote-store`: a nix daemon reached over a remowt connection, attic and
+  http binary caches.
+* `minihydra`, `nixlike`, `goodlog-subscriber`,
+  `opentelemetry-exporter-env`.
+
+The dev shell has the static Nix libraries the bindings link against:
+
+[source,sh]
+----
+nix develop
+cargo test --workspace
+----

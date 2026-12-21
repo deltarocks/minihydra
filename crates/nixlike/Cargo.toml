@@ -1,0 +1,13 @@
+[package]
+name = "nixlike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+itertools.workspace = true
+linked-hash-map.workspace = true
+peg.workspace = true
+serde.workspace = true

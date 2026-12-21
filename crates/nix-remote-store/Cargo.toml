@@ -1,0 +1,29 @@
+[package]
+name = "nix-remote-store"
+description = "Nix stores away from this machine: a daemon over a remowt connection, attic and http binary caches"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nix-daemon.workspace = true
+nix-store-path.workspace = true
+remowt-client.workspace = true
+remowt-endpoints.workspace = true
+
+anyhow.workspace = true
+async-compression.workspace = true
+bytes.workspace = true
+camino.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros"] }
+tokio-util = { workspace = true, features = ["io"] }
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

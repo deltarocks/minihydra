@@ -1,0 +1,78 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+package.version = "0.1.9"
+package.edition = "2024"
+package.rust-version = "1.95.0"
+package.license = "MIT"
+
+[workspace.lints.clippy]
+significant_drop_in_scrutinee = "warn"
+
+[workspace.dependencies]
+goodlog-subscriber = { version = "0.1.9", path = "./crates/goodlog-subscriber" }
+minihydra = { version = "0.1.9", path = "./crates/minihydra" }
+nix-daemon = { version = "0.1.9", path = "./crates/nix-daemon" }
+nix-drv = { version = "0.1.9", path = "./crates/nix-drv" }
+nix-eval = { version = "0.1.9", path = "./crates/nix-eval" }
+nix-remote-store = { version = "0.1.9", path = "./crates/nix-remote-store" }
+nix-store = { version = "0.1.9", path = "./crates/nix-store" }
+nix-store-path = { version = "0.1.9", path = "./crates/nix-store-path" }
+nixlike = { version = "0.1.9", path = "./crates/nixlike" }
+opentelemetry-exporter-env = { version = "0.1.9", path = "./crates/opentelemetry-exporter-env" }
+
+pds-bytes-runtime = "0.3.2"
+pds2-build = "0.1.2"
+pds2-specializer-bytes = "0.3.6"
+pds2-specializer-generic = "0.3.6"
+pds2-specializer-protodef = "0.3.6"
+remowt-client = "0.2.0"
+remowt-endpoints = "0.2.0"
+
+anyhow = "1.0"
+async-compression = { version = "0.4", features = ["brotli", "bzip2", "tokio", "xz", "zstd"] }
+base64 = "0.22.1"
+bindgen = "0.72.0"
+bytes = "1.11.0"
+camino = "1.2.2"
+clap = { version = "4.5", features = ["derive", "env", "unicode", "wrap_help"] }
+console-subscriber = "0.5.0"
+cxx = "1.0.168"
+cxx-build = "1.0.168"
+futures = "0.3.31"
+hex = "0.4.3"
+http-body-util = "0.1"
+human-repr = "1.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+indicatif = "0.18"
+insta = "1"
+itertools = "0.15.0"
+linked-hash-map = "0.5.6"
+opentelemetry = "0.32.0"
+opentelemetry-appender-tracing = "0.32.0"
+opentelemetry-otlp = { version = "0.32.0", features = ["grpc-tonic", "gzip-tonic", "http-json", "reqwest-rustls"] }
+opentelemetry_sdk = "0.32.0"
+peg = "0.8.5"
+regex = "1.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+scopeguard = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
+test-log = { version = "0.2.19", features = ["trace"] }
+thiserror = "2.0.12"
+tokio = { version = "1.45.1", features = ["fs", "macros", "rt", "rt-multi-thread", "sync", "time", "tracing"] }
+tokio-util = "0.7.11"
+tracing = "0.1"
+tracing-indicatif = "0.3.13"
+tracing-opentelemetry = "0.33.0"
+http = "1.6.0"
+# For fixed coloring needs to be updated to https://github.com/tokio-rs/tracing/pull/3484
+tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt"] }
+vte = { version = "0.15.0", features = ["ansi"] }
+
+[profile.dev]
+panic = "abort"
+[profile.release]
+panic = "abort"
