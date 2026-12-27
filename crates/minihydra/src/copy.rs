@@ -3,15 +3,18 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
-use nix_daemon::{Cloned, CopyEvent, StoreReadFactory, StoreWriteFactory, copy_closure_parallel};
+#[cfg(feature = "progress")]
+use goodlog_progress::SpanExt as _;
+use nix_daemon::{
+	Cloned, CopyEvent, StoreReadFactory, StoreWriteFactory, copy_closure_parallel, try_in_span,
+};
 use nix_remote_store::{AtticCache, HttpCache};
 use nix_store_path::StorePath;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::sleep;
-use tracing::{Instrument as _, debug, info_span};
-#[cfg(feature = "indicatif")]
-use tracing_indicatif::span_ext::IndicatifSpanExt as _;
+use tracing::debug;
 
+use crate::span::work_span;
 use crate::store::BuilderStore;
 
 /// Waited out after releasing a half claim, so that whoever did get both sides has a chance to finish
@@ -109,12 +112,15 @@ pub async fn reporting<
 	S: StoreReadFactory + Budgeted,
 	D: StoreWriteFactory + Budgeted + Throughput,
 >(
-	what: &str,
+	why: &str,
+	from: &str,
+	to: &str,
 	src: &S,
 	dst: &D,
 	paths: &[StorePath],
 	jobs: usize,
 ) -> Result<()> {
+	let what = format!("{why}: {from} -> {to}");
 	// One pair is worth waiting for, since without it there is no copy at all. Extra workers only make
 	// this copy faster, so they are taken from whatever is spare and never queued for.
 	let (mut first, mut second) = claim(src.budget(), dst.budget(), 1).await;
@@ -129,7 +135,7 @@ pub async fn reporting<
 	}
 	debug!("{what}: {pairs} of {jobs} workers");
 
-	let span = info_span!("copying", what);
+	let span = work_span!("copying", what = why, from, to, unit = "bytes");
 	let progress = span.clone();
 
 	let started = std::time::Instant::now();
@@ -137,19 +143,19 @@ pub async fn reporting<
 	let moved_in = moved.clone();
 	let mut planned_bytes = 0u64;
 	let mut deduplicated = 0u64;
-	copy_closure_parallel(src, dst, paths, pairs, &mut move |event| {
+	let mut on_event = move |event: CopyEvent<'_>| {
 		let _entered = progress.enter();
 		match event {
 			CopyEvent::WaitingReader => {
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				progress.pb_set_message("waiting reader");
 			}
 			CopyEvent::WaitingWriter => {
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				progress.pb_set_message("waiting writer");
 			}
 			CopyEvent::Planning => {
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				progress.pb_set_message("planning");
 			}
 			CopyEvent::Planned {
@@ -167,7 +173,7 @@ pub async fn reporting<
 				} else {
 					None
 				};
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				{
 					if let Some(m) = msg {
 						progress.pb_set_message(&m);
@@ -179,29 +185,32 @@ pub async fn reporting<
 				}
 			}
 			CopyEvent::PathStarted { done, total, .. } => {
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				progress.pb_set_message(&format!("{done}/{total} paths"));
 				let _ = (done, total);
 			}
 			CopyEvent::PathFinished { index, total, .. } => {
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				progress.pb_set_message(&format!("{}/{total} paths", index + 1));
 				let _ = (index, total);
 			}
 			CopyEvent::Transferred { bytes } => {
 				moved_in.store(bytes, Ordering::Relaxed);
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				progress.pb_set_position(bytes);
 				let _ = bytes;
 			}
 			CopyEvent::Deduplicated { bytes } => {
 				deduplicated += bytes;
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				progress.pb_set_length(planned_bytes.saturating_sub(deduplicated));
 			}
 		}
-	})
-	.instrument(span)
+	};
+	try_in_span(
+		span,
+		copy_closure_parallel(src, dst, paths, pairs, &mut on_event),
+	)
 	.await?;
 	dst.observe(
 		moved.load(Ordering::Relaxed),

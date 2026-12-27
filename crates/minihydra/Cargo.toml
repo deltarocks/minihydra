@@ -11,6 +11,7 @@ workspace = true
 anyhow.workspace = true
 camino.workspace = true
 futures.workspace = true
+goodlog-progress = { workspace = true, optional = true }
 nix-daemon.workspace = true
 nix-drv.workspace = true
 nix-remote-store.workspace = true
@@ -21,10 +22,9 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "rt", "sync"] }
 tokio-util.workspace = true
 tracing.workspace = true
-tracing-indicatif = { workspace = true, optional = true }
 
 [features]
-indicatif = ["dep:tracing-indicatif", "nix-daemon/indicatif"]
+progress = ["dep:goodlog-progress", "nix-daemon/progress"]
 
 [dev-dependencies]
 insta.workspace = true

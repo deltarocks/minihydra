@@ -9,11 +9,11 @@ rust-version.workspace = true
 anyhow.workspace = true
 camino = { workspace = true, features = ["serde1"] }
 cxx.workspace = true
+goodlog-progress = { workspace = true, optional = true }
 itertools.workspace = true
 nix-store-path.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tracing.workspace = true
-tracing-indicatif = { workspace = true, optional = true }
 vte.workspace = true
 
 [build-dependencies]
@@ -21,4 +21,4 @@ bindgen.workspace = true
 cxx-build.workspace = true
 
 [features]
-indicatif = ["dep:tracing-indicatif"]
+progress = ["dep:goodlog-progress"]

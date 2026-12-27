@@ -4,13 +4,13 @@ use std::sync::{LazyLock, Mutex};
 
 use camino::Utf8PathBuf;
 use cxx::ExternType;
+#[cfg(feature = "progress")]
+use goodlog_progress::SpanExt as _;
 use nix_store_path::DrvPath;
 use tracing::{
 	Level, Span, debug, debug_span, error, error_span, info, info_span, trace, trace_span, warn,
 	warn_span,
 };
-#[cfg(feature = "indicatif")]
-use tracing_indicatif::span_ext::IndicatifSpanExt as _;
 use vte::Parser;
 
 #[derive(Debug)]
@@ -97,7 +97,7 @@ impl ActivityType {
 				let drv = parse_drv(drv);
 				let from = parse_host(from);
 				let to = parse_host(to);
-				debug_span!(target: "nix::copy-path", "copying", drv, from, to)
+				debug_span!(target: "nix::copy-path", "copying", drv, from, to, unit = "bytes")
 			}
 			(ActivityType::Build, [Str(drv), Str(host), Int(_), Int(_)]) => {
 				let drv = parse_drv(drv);
@@ -105,13 +105,13 @@ impl ActivityType {
 				info_span!(target: "nix::build", "building", drv, host)
 			}
 			(ActivityType::FileTransfer, [Str(file)]) => {
-				info_span!(target: "nix::file-transfer", "downloading", file)
+				info_span!(target: "nix::file-transfer", "downloading", file, unit = "bytes")
 			}
 			(ActivityType::Realise, []) => {
 				debug_span!(target: "nix::realise", "realising")
 			}
 			(ActivityType::CopyPaths, []) => {
-				debug_span!(target: "nix::copy-paths", "copying paths")
+				debug_span!(target: "nix::copy-paths", "copying paths", unit = "paths")
 			}
 			// Umbrella progress activity. Nix emits it at lvlError ("always show"),
 			// which would otherwise become a noisy ERROR `action` span — give it an
@@ -300,7 +300,7 @@ static NIX_SPAN_MAPPING: LazyLock<Mutex<HashMap<u64, Span>>> =
 
 #[derive(Debug)]
 enum FieldValue {
-	Int(i32),
+	Int(u64),
 	Str(String),
 }
 
@@ -311,7 +311,7 @@ struct StartActivityBuilder {
 	fields: Vec<FieldValue>,
 }
 impl StartActivityBuilder {
-	fn add_int_field(&mut self, i: i32) {
+	fn add_int_field(&mut self, i: u64) {
 		self.fields.push(FieldValue::Int(i));
 	}
 	fn add_string_field(&mut self, v: &[u8]) {
@@ -344,7 +344,7 @@ impl StartActivityBuilder {
 		};
 		if !s.trim().is_empty() {
 			let s = ansi_filter(s);
-			#[cfg(feature = "indicatif")]
+			#[cfg(feature = "progress")]
 			{
 				span.pb_set_message(&s);
 			}
@@ -364,10 +364,7 @@ impl StartActivityBuilder {
 				trace!(target: "nix", "{}", s)
 			}
 		} else {
-			#[cfg(feature = "indicatif")]
-			{
-				span.pb_start();
-			}
+			span.in_scope(|| {});
 		}
 		mapping.insert(self.activity_id, span);
 	}
@@ -399,10 +396,10 @@ impl StartActivityBuilder {
 				debug!(target: "nix::phase", phase)
 			}
 			(ResultType::Progress, [Int(_done), Int(_expected), Int(_), Int(_)]) => {
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				{
-					parent.pb_set_length(*_expected as u64);
-					parent.pb_set_position(*_done as u64);
+					parent.pb_set_length(*_expected);
+					parent.pb_set_position(*_done);
 				}
 			}
 			_ => warn!("unknown progress report: {:?}({:?})", &res, &self.fields),
@@ -559,7 +556,7 @@ pub mod nix_logging_cxx {
 	extern "Rust" {
 		type StartActivityBuilder;
 		fn new_start_activity(activity_id: u64, lvl: u32, typ: u32) -> Box<StartActivityBuilder>;
-		fn add_int_field(&mut self, i: i32);
+		fn add_int_field(&mut self, i: u64);
 		fn add_string_field(&mut self, v: &[u8]);
 		fn emit(&mut self, parent: u64, s: &str);
 		fn emit_result(&mut self, ty: u32);

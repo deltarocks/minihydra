@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 futures.workspace = true
+goodlog-progress = { workspace = true, optional = true }
 nix-store-path.workspace = true
 pds-bytes-runtime.workspace = true
 scopeguard = { workspace = true, optional = true }
@@ -18,7 +19,6 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
 tracing.workspace = true
-tracing-indicatif = { workspace = true, optional = true }
 
 [build-dependencies]
 pds2-build.workspace = true
@@ -27,7 +27,7 @@ pds2-specializer-generic.workspace = true
 pds2-specializer-protodef.workspace = true
 
 [features]
-indicatif = ["dep:tracing-indicatif"]
+progress = ["dep:goodlog-progress"]
 testing = ["dep:scopeguard"]
 
 [dev-dependencies]

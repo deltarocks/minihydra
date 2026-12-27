@@ -5,13 +5,14 @@ use anyhow::Result;
 use nix_daemon::BuildStatus;
 use nix_daemon::testing::info;
 use nix_drv::DrvGraph;
+use nix_remote_store::AtticCache;
 use nix_store_path::StorePath;
 
 use crate::builder::Builder;
 use crate::failure::{BuildFailure, FailureKind};
 use crate::schedule::{
-	BuildEvent, BuildReport, DrvOutcome, Hydra, HydraOpts, Job, RootDest, SweepStats, Want,
-	WantOutcome,
+	BuildEvent, BuildReport, CacheMode, DrvOutcome, Hydra, HydraOpts, Job, RootDest, SweepStats,
+	Want, WantOutcome,
 };
 use crate::store::BuilderStore;
 use crate::testing::*;
@@ -315,6 +316,67 @@ async fn failure_taints_dependents() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn only_failed_builds_mark_their_span() {
+	let (spans, _guards) = Spans::capture();
+	let local = FakeDaemon::new("local");
+	let b0 = FakeDaemon::new("b0")
+		.on_build(
+			"c",
+			Outcome::Fail {
+				status: BuildStatus::PermanentFailure,
+				message: "exit code 1\nlast log line".to_owned(),
+			},
+		)
+		.on_build(
+			"flaky",
+			Outcome::FailThenBuilt {
+				times: 1,
+				message: "connection reset by peer".to_owned(),
+			},
+		);
+	let hydra = hydra(
+		&local,
+		vec![builder(&b0, X86, 2).await],
+		HydraOpts {
+			build_attempts: 2,
+			..opts()
+		},
+	);
+	let graph = graph(
+		"a",
+		vec![
+			node("a", &["b", "flaky"], &[]),
+			node("b", &["c"], &[]),
+			node("c", &[], &[]),
+			node("flaky", &[], &[]),
+		],
+	);
+
+	let result = run(&hydra, &graph, RootDest::Local, &Events::default()).await;
+
+	assert!(result.is_err());
+	assert_eq!(b0.build_calls("flaky"), 2);
+	let build = |name: &str, entered: bool, follows: &[&str]| BuildSpan {
+		drv: name.to_owned(),
+		entered,
+		follows: follows.iter().map(|name| (*name).to_owned()).collect(),
+		..BuildSpan::default()
+	};
+	assert_eq!(
+		spans.builds(),
+		[
+			build("a", false, &["b", "flaky"]),
+			build("b", false, &["c"]),
+			BuildSpan {
+				error: Some("exit code 1 (c failed on b0 (PermanentFailure))".to_owned()),
+				..build("c", true, &[])
+			},
+			build("flaky", true, &[]),
+		]
+	);
+}
+
+#[tokio::test(start_paused = true)]
 async fn failure_includes_daemon_errors() {
 	let local = FakeDaemon::new("local");
 	let b0 = FakeDaemon::new("b0")
@@ -384,6 +446,7 @@ async fn transient_failures_are_retried() {
 
 #[tokio::test(start_paused = true)]
 async fn concurrent_jobs_build_a_shared_derivation_once() {
+	let (spans, _guards) = Spans::capture();
 	let local = FakeDaemon::new("local");
 	let b0 = FakeDaemon::new("b0").delaying("c", Duration::from_secs(1));
 	let hydra = hydra(&local, vec![builder(&b0, X86, 4).await], opts());
@@ -405,6 +468,21 @@ async fn concurrent_jobs_build_a_shared_derivation_once() {
 	assert!(local.store.has(&out("a1")));
 	assert!(local.store.has(&out("a2")));
 	assert_rooted_before_use(&[&b0]);
+	let builds = spans.builds();
+	assert_eq!(builds.len(), 4);
+	assert!(
+		builds.iter().all(|build| build.entered && !build.cancelled),
+		"{builds:?}"
+	);
+	let shared: Vec<&[String]> = builds
+		.iter()
+		.filter(|build| build.drv == "c")
+		.map(|build| build.follows.as_slice())
+		.collect();
+	assert!(
+		matches!(shared[..], [[], [other]] | [[other], []] if other == "c"),
+		"only the waiting build follows the other one: {builds:?}"
+	);
 }
 
 #[tokio::test(start_paused = true)]
@@ -971,6 +1049,7 @@ async fn cancel_after(token: &CancellationToken, delay: Duration) {
 
 #[tokio::test(start_paused = true)]
 async fn cancel_stops_pending_work() {
+	let (spans, _guards) = Spans::capture();
 	let local = FakeDaemon::new("local");
 	let b0 = FakeDaemon::new("b0").delaying("c", Duration::from_secs(10));
 	let hydra = hydra(&local, vec![builder(&b0, X86, 1).await], opts());
@@ -1003,6 +1082,10 @@ async fn cancel_stops_pending_work() {
 	}
 	assert!(b0.built().is_empty(), "c was aborted mid-build");
 	assert_eq!(b0.build_calls("b"), 0);
+	let builds = spans.builds();
+	assert!(builds.iter().all(|build| build.cancelled), "{builds:?}");
+	let entered: Vec<bool> = builds.iter().map(|build| build.entered).collect();
+	assert_eq!(entered, [false, false, true], "only c had started");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1264,4 +1347,449 @@ async fn infrastructure_failures_stop_the_job() {
 	assert_eq!(cancelled, 2);
 	let built: usize = names.iter().map(|name| b0.build_calls(name)).sum();
 	assert_eq!(built, 3, "nothing is started after the breaker trips");
+}
+
+async fn failing(
+	hydra: &Hydra,
+	graph: &DrvGraph,
+	roots: RootDest,
+	target: Option<&Arc<FakeDaemon>>,
+) -> Spans {
+	let (spans, _guards) = Spans::capture();
+	let _ = run_with(hydra, graph, roots, target, None, &Events::default()).await;
+	spans
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_input_copy_marks_its_spans() {
+	let local = FakeDaemon::new("local").holding([source("s", 64)]);
+	let b0 = FakeDaemon::new("b0").failing_writes(WriteFault::Refuse);
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &[], &["s"])]);
+
+	let spans = failing(&hydra, &graph, RootDest::None, None).await;
+
+	assert_eq!(
+		spans.failed(),
+		["building", "copying", "fetching inputs", "transferring"]
+	);
+	assert!(spans.cancelled().is_empty(), "{:?}", spans.cancelled());
+	let builds = spans.builds();
+	assert!(builds[0].follows.is_empty(), "a retry can still build it");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_input_copy_marks_its_spans() {
+	let (spans, _guards) = Spans::capture();
+	let local = FakeDaemon::new("local").holding([source("s", 64)]);
+	let b0 = FakeDaemon::new("b0").failing_writes(WriteFault::Hang);
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &[], &["s"])]);
+	let token = CancellationToken::new();
+	let events = Events::default();
+	let sink = events.sink();
+
+	let (report, ()) = tokio::join!(
+		hydra.run(cancellable(&graph, &token), &sink),
+		cancel_after(&token, Duration::from_secs(1)),
+	);
+
+	assert!(report.expect("cancelled").cancelled);
+	assert_eq!(
+		spans.cancelled(),
+		["building", "copying", "fetching inputs", "transferring"]
+	);
+	assert!(spans.failed().is_empty(), "{:?}", spans.failed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_delivery_marks_its_spans() {
+	let local = FakeDaemon::new("local").failing_writes(WriteFault::Refuse);
+	let b0 = FakeDaemon::new("b0");
+	let target = FakeDaemon::new("target")
+		.airgapped()
+		.failing_writes(WriteFault::Refuse);
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &[], &[])]);
+
+	let locally = failing(&hydra, &graph, RootDest::Local, None).await;
+	let elsewhere = failing(
+		&hydra,
+		&graph,
+		RootDest::Store {
+			name: "target".to_owned(),
+			store: BuilderStore::fake(target),
+		},
+		None,
+	)
+	.await;
+
+	assert_eq!(
+		locally.failed(),
+		["copying", "materialising the result", "transferring"]
+	);
+	assert_eq!(
+		elsewhere.failed(),
+		[
+			"copying",
+			"delivering the result",
+			"substituting",
+			"transferring"
+		]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_early_delivery_marks_its_span() {
+	let (spans, _guards) = Spans::capture();
+	let local = FakeDaemon::new("local");
+	let b0 = FakeDaemon::new("b0").delaying("d", Duration::from_secs(1));
+	let previous = old("system");
+	let target = FakeDaemon::new("target")
+		.holding([
+			info(&previous, &[&old("b-1.0")], 64),
+			info(&old("b-1.0"), &[], 64),
+		])
+		.failing_writes(WriteFault::Refuse);
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph(
+		"a",
+		vec![
+			node("a", &["b-2.0", "d"], &[]),
+			node("b-2.0", &[], &[]),
+			node("d", &[], &[]),
+		],
+	);
+	let roots = RootDest::Store {
+		name: "target".to_owned(),
+		store: BuilderStore::fake(target),
+	};
+
+	let _ = run_with(
+		&hydra,
+		&graph,
+		roots,
+		None,
+		Some(previous),
+		&Events::default(),
+	)
+	.await;
+
+	assert!(
+		spans.failed().contains(&"delivering early"),
+		"{:?}",
+		spans.failed()
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_relay_marks_its_span() {
+	let local = FakeDaemon::new("local").airgapped();
+	let b0 = FakeDaemon::new("b0");
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &[], &["s"])]);
+
+	let spans = failing(&hydra, &graph, RootDest::None, None).await;
+
+	assert_eq!(
+		spans.failed(),
+		["building", "fetching inputs", "substituting for relay"]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_queries_mark_their_spans() {
+	let local = FakeDaemon::new("local");
+	let b0 = FakeDaemon::new("b0");
+	let target = FakeDaemon::new("target");
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &[], &[])]);
+
+	target.disconnect();
+	let without_target = failing(&hydra, &graph, RootDest::None, Some(&target)).await;
+	assert_eq!(without_target.failed(), ["probing"]);
+
+	let other = self::graph("b", vec![node("b", &[], &[])]);
+	b0.disconnect();
+	let without_builder = failing(&hydra, &other, RootDest::None, None).await;
+	assert_eq!(
+		without_builder.failed(),
+		["building", "checking outputs and inputs", "probing"]
+	);
+
+	local.disconnect();
+	let without_local = failing(&hydra, &other, RootDest::None, None).await;
+	assert_eq!(without_local.failed(), ["locating", "planning", "probing"]);
+}
+
+#[tokio::test]
+async fn failed_uploads_mark_their_spans() {
+	let local = FakeDaemon::new("local");
+	let b0 = FakeDaemon::new("b0");
+	let attic = AtticCache::new("http://127.0.0.1:1", "cache".to_owned(), "token").expect("attic");
+	let hydra = Hydra::with_local(
+		vec![builder(&b0, X86, 2).await],
+		Some(attic),
+		Vec::new(),
+		HydraOpts {
+			cache: CacheMode::Push,
+			..opts()
+		},
+		BuilderStore::fake(local),
+	)
+	.expect("a fleet with a cache");
+	let graph = graph("a", vec![node("a", &[], &[])]);
+
+	let spans = failing(&hydra, &graph, RootDest::Cache, None).await;
+
+	assert_eq!(
+		spans.failed(),
+		["copying", "copying", "delivering the result", "uploading"]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_planning_marks_its_spans() {
+	let (spans, _guards) = Spans::capture();
+	let local = FakeDaemon::new("local");
+	let b0 = FakeDaemon::new("b0");
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	b0.slow_queries(Duration::from_secs(10));
+	let graph = graph("a", vec![node("a", &[], &[])]);
+	let token = CancellationToken::new();
+	let events = Events::default();
+	let sink = events.sink();
+
+	let (report, ()) = tokio::join!(
+		hydra.run(cancellable(&graph, &token), &sink),
+		cancel_after(&token, Duration::from_secs(1)),
+	);
+
+	assert!(report.expect("cancelled").cancelled);
+	assert_eq!(spans.cancelled(), ["locating", "planning", "probing"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_sizing_marks_its_spans() {
+	let (spans, _guards) = Spans::capture();
+	let local = FakeDaemon::new("local")
+		.holding([source("s", 64)])
+		.slow_infos(Duration::from_secs(10));
+	let b0 = FakeDaemon::new("b0");
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &[], &["s"])]);
+	let token = CancellationToken::new();
+	let events = Events::default();
+	let sink = events.sink();
+
+	let (report, ()) = tokio::join!(
+		hydra.run(cancellable(&graph, &token), &sink),
+		cancel_after(&token, Duration::from_secs(1)),
+	);
+
+	assert!(report.expect("cancelled").cancelled);
+	assert_eq!(
+		spans.cancelled(),
+		["building", "sizing inputs", "sizing inputs"]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_input_probe_marks_its_span() {
+	let (spans, _guards) = Spans::capture();
+	let local = FakeDaemon::new("local").holding([
+		info(&src("s"), &[&src("referenced")], 64),
+		source("referenced", 64),
+	]);
+	let b0 = FakeDaemon::new("b0").delaying("c", Duration::from_secs(5));
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &["c"], &["s"]), node("c", &[], &[])]);
+	let token = CancellationToken::new();
+	let events = Events::default();
+	let sink = events.sink();
+
+	let (report, (), ()) = tokio::join!(
+		hydra.run(cancellable(&graph, &token), &sink),
+		async {
+			tokio::time::sleep(Duration::from_secs(2)).await;
+			b0.slow_queries(Duration::from_secs(10));
+		},
+		cancel_after(&token, Duration::from_secs(7)),
+	);
+
+	assert!(report.expect("cancelled").cancelled);
+	assert_eq!(spans.cancelled(), ["building", "probing inputs"]);
+}
+
+#[tokio::test]
+async fn cancelled_cache_query_marks_its_span() {
+	let (spans, _guards) = Spans::capture();
+	let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+		.await
+		.expect("a free port");
+	let endpoint = format!("http://{}", silent.local_addr().expect("bound"));
+	let attic = AtticCache::new(&endpoint, "cache".to_owned(), "token").expect("attic");
+	let b0 = FakeDaemon::new("b0");
+	let hydra = Hydra::with_local(
+		vec![builder(&b0, X86, 2).await],
+		Some(attic),
+		Vec::new(),
+		HydraOpts {
+			cache: CacheMode::Push,
+			..opts()
+		},
+		BuilderStore::fake(FakeDaemon::new("local")),
+	)
+	.expect("a fleet with a cache");
+	let graph = graph("a", vec![node("a", &[], &[])]);
+	let token = CancellationToken::new();
+	let events = Events::default();
+	let sink = events.sink();
+
+	let (report, ()) = tokio::join!(hydra.run(cancellable(&graph, &token), &sink), async {
+		let _asked = silent.accept().await;
+		token.cancel();
+	});
+
+	assert!(report.expect("cancelled").cancelled);
+	assert_eq!(spans.cancelled(), ["asking caches", "planning"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn copy_errors_start_with_the_cause() {
+	let mut signed = source("s", 64);
+	signed.sigs = vec!["cache.example-1:c2lnbmF0dXJl".to_owned()];
+	let local = FakeDaemon::new("local").holding([signed]);
+	let b0 = FakeDaemon::new("b0").failing_writes(WriteFault::Refuse);
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &[], &["s"])]);
+	let (spans, _guards) = Spans::capture();
+	let events = Events::default();
+
+	let result = run(&hydra, &graph, RootDest::None, &events).await;
+
+	let errors = spans.errors();
+	assert_eq!(errors.len(), 4, "{errors:?}");
+	for (name, error) in &errors {
+		assert!(
+			error.starts_with("no space left on b0 ("),
+			"{name}: {error}"
+		);
+		assert!(
+			error.contains("signed by cache.example-1"),
+			"{name}: {error}"
+		);
+	}
+	let returned = format!("{:#}", result.err().expect("the copy fails"));
+	assert!(
+		returned.contains("copying inputs of a: local -> b0: writing")
+			&& returned.ends_with("no space left on b0"),
+		"{returned}"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn build_errors_start_with_the_cause() {
+	let local = FakeDaemon::new("local");
+	let b0 = FakeDaemon::new("b0")
+		.logging("a", &["error: hash mismatch\n  specified: A\n"])
+		.on_build(
+			"a",
+			Outcome::Fail {
+				status: BuildStatus::PermanentFailure,
+				message: String::new(),
+			},
+		);
+	let cache = MemFailureCache::knowing("b", "b failed on b1 (TimedOut): timed out\nlast line");
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts()).with_failure_cache(cache);
+	let (spans, _guards) = Spans::capture();
+
+	for name in ["a", "b"] {
+		let graph = graph(name, vec![node(name, &[], &[])]);
+		let _ = run(&hydra, &graph, RootDest::None, &Events::default()).await;
+	}
+
+	assert_eq!(
+		spans.errors(),
+		[
+			(
+				"building",
+				"error: hash mismatch (a failed on b0 (PermanentFailure))".to_owned()
+			),
+			(
+				"building",
+				"timed out (b failed on b1 (TimedOut))".to_owned()
+			),
+		]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_retry_of_a_copy_names_its_attempt() {
+	let (spans, _guards) = Spans::capture();
+	let local = FakeDaemon::new("local").holding([source("s", 64)]);
+	let b0 = FakeDaemon::new("b0").failing_writes(WriteFault::Reset);
+	let hydra = hydra(
+		&local,
+		vec![builder(&b0, X86, 2).await],
+		HydraOpts {
+			build_attempts: 2,
+			..opts()
+		},
+	);
+	let graph = graph("a", vec![node("a", &[], &["s"])]);
+	let events = Events::default();
+
+	let (result, ()) = tokio::join!(run(&hydra, &graph, RootDest::None, &events), async {
+		tokio::time::sleep(Duration::from_secs(1)).await;
+		*b0.write_fault.lock().expect("lock") = None;
+	});
+
+	result.expect("the second attempt succeeds");
+	let second = Some("2".to_owned());
+	assert_eq!(
+		spans.attempts("fetching inputs"),
+		[(true, None), (false, second.clone())]
+	);
+	assert_eq!(
+		spans.attempts("checking outputs and inputs"),
+		[(false, None), (false, second)]
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn build_errors_start_with_the_reason_nix_gives() {
+	let local = FakeDaemon::new("local");
+	let message = "Cannot build '\x1b[35;1m/nix/store/x-a.drv\x1b[0m'.\n\
+		Reason: \x1b[31;1mbuilder failed with exit code 2\x1b[0m.\n\
+		Output paths:\n  \x1b[35;1m/nix/store/x-a\x1b[0m\n\
+		Last 1 log lines:\n> Reason: none\n";
+	let b0 = FakeDaemon::new("b0").on_build(
+		"a",
+		Outcome::Fail {
+			status: BuildStatus::PermanentFailure,
+			message: message.to_owned(),
+		},
+	);
+	let hydra = hydra(&local, vec![builder(&b0, X86, 2).await], opts());
+	let graph = graph("a", vec![node("a", &[], &[])]);
+	let (spans, _guards) = Spans::capture();
+	let events = Events::default();
+
+	let result = run(&hydra, &graph, RootDest::None, &events).await;
+
+	assert_eq!(
+		spans.errors(),
+		[(
+			"building",
+			"builder failed with exit code 2 \
+			 (a failed on b0 (PermanentFailure): Cannot build '/nix/store/x-a.drv')"
+				.to_owned()
+		)]
+	);
+	let returned = format!("{:#}", result.err().expect("the build fails"));
+	assert!(
+		returned.contains("a failed on b0 (PermanentFailure): Cannot build"),
+		"{returned}"
+	);
 }

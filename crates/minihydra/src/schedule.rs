@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -12,7 +12,8 @@ use futures::future::{AbortHandle, abortable};
 use futures::stream::{FuturesUnordered, StreamExt as _, TryStreamExt as _};
 use nix_daemon::{
 	BuildMode, BuildStatus, Field, Flight, FlightGuard, LogMessage, ResultType, SingleFlight,
-	StoreReadFactory, StoreWrite as _, StoreWriteFactory, UnixDaemon,
+	StoreReadFactory, StoreWrite as _, StoreWriteFactory, UnixDaemon, in_span, record_error,
+	try_in_span,
 };
 use nix_drv::{DrvGraph, DrvNode, DrvOutput};
 use nix_remote_store::{AtticCache, HttpCache};
@@ -22,23 +23,25 @@ use tokio::sync::{OnceCell, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout_at;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument as _, debug, info, info_span, warn};
+use tracing::field::{Empty, display};
+use tracing::{Instrument as _, Span, debug, info, warn};
 
-#[cfg(feature = "indicatif")]
-use tracing_indicatif::span_ext::IndicatifSpanExt as _;
+#[cfg(feature = "progress")]
+use goodlog_progress::SpanExt as _;
 
 use crate::builder::{
 	Builder, PROBE_CONCURRENCY, SUBSTITUTE_COST_SECS, VALID_BATCH, accepted_by_any, pick, pick_any,
 };
 use crate::convert::to_basic;
 use crate::ensure::{Dst, PUSH_ROOTS, REALISE_LOCALLY, REALISE_ON, TRANSFER, ensure};
-use crate::failure::{BuildFailure, FailureCache, FailureKind, NoBuilder};
+use crate::failure::{BuildFailure, FailureCache, FailureKind, NoBuilder, headline, plain};
 use crate::fleet::Fleet;
 use crate::graph::{Order, advance, failure_report, unbuildable_systems};
 use crate::history::{History, NodeHistory};
 use crate::knowledge::{Knowledge, Site};
 use crate::log::{BuildAttempt, LogEnd, LogGuard, LogSink, SharedLog};
 use crate::pool::{BuilderGone, BuilderId, Pool};
+use crate::span::work_span;
 use crate::stats::{BuildStats, PhaseStats, secs};
 use crate::store::{BuilderConn, BuilderStore, valid_chunk};
 use crate::target::Target;
@@ -337,22 +340,7 @@ fn transient(error: &anyhow::Error) -> bool {
 }
 
 fn is_error_message(text: &str) -> bool {
-	let mut plain = String::with_capacity(text.len());
-	let mut chars = text.chars();
-	while let Some(c) = chars.next() {
-		if c != '\x1b' {
-			plain.push(c);
-			continue;
-		}
-		if chars.next() == Some('[') {
-			for c in chars.by_ref() {
-				if ('\x40'..='\x7e').contains(&c) {
-					break;
-				}
-			}
-		}
-	}
-	plain.trim_start().starts_with("error:")
+	plain(text).trim_start().starts_with("error:")
 }
 
 type Resolved = HashMap<DrvPath, HashMap<String, StorePath>>;
@@ -472,32 +460,38 @@ async fn deliver_roots(
 ) -> Result<()> {
 	match dest {
 		RootDest::None => Ok(()),
-		RootDest::Local => ensure(
-			fleet,
-			Dst::Local,
-			roots,
-			REALISE_LOCALLY,
-			"the result",
-			target,
+		RootDest::Local => try_in_span(
+			work_span!("materialising the result", on = "local"),
+			ensure(
+				fleet,
+				Dst::Local,
+				roots,
+				REALISE_LOCALLY,
+				"the result",
+				target,
+			),
 		)
-		.instrument(info_span!("materialising the result"))
 		.await
 		.context("materialising the result locally"),
-		RootDest::Store { name, store } => ensure(
-			fleet,
-			Dst::Foreign { name, store },
-			roots,
-			REALISE_ON,
-			"the result",
-			None,
+		RootDest::Store { name, store } => try_in_span(
+			work_span!("delivering the result", to = %name),
+			ensure(
+				fleet,
+				Dst::Foreign { name, store },
+				roots,
+				REALISE_ON,
+				"the result",
+				None,
+			),
 		)
-		.instrument(info_span!("delivering the result", to = %name))
 		.await
 		.with_context(|| format!("delivering the result to {name}")),
-		RootDest::Cache => ensure(fleet, Dst::Attic, roots, PUSH_ROOTS, "the result", target)
-			.instrument(info_span!("delivering the result", to = "attic"))
-			.await
-			.context("delivering the result to the cache"),
+		RootDest::Cache => try_in_span(
+			work_span!("delivering the result", to = "attic"),
+			ensure(fleet, Dst::Attic, roots, PUSH_ROOTS, "the result", target),
+		)
+		.await
+		.context("delivering the result to the cache"),
 	}
 }
 
@@ -630,10 +624,12 @@ async fn build_one(
 	drv_path: &DrvPath,
 	node: &DrvNode,
 	attempt: usize,
+	building: &Span,
 ) -> Result<Step> {
 	let fleet = run.fleet;
 	let plan = run.plan;
 	let knowledge = &fleet.knowledge;
+	let retry = (attempt > 1).then_some(attempt);
 	let Some(wanted) = plan.builds.get(drv_path) else {
 		bail!("{drv_path} was never planned");
 	};
@@ -655,13 +651,16 @@ async fn build_one(
 		});
 	}
 
-	knowledge
-		.describe(&inputs, fleet)
-		.instrument(info_span!("sizing inputs", drv = %node.name))
-		.await;
-	probe(fleet, node, &knowledge.paths(&inputs))
-		.instrument(info_span!("probing inputs", drv = %node.name))
-		.await;
+	in_span(
+		work_span!("sizing inputs", drv = %node.name),
+		knowledge.describe(&inputs, fleet),
+	)
+	.await;
+	in_span(
+		work_span!("probing inputs", drv = %node.name),
+		probe(fleet, node, &knowledge.paths(&inputs)),
+	)
+	.await;
 
 	let mut pool_changed = fleet.builders.subscribe();
 	let deadline = fleet
@@ -698,11 +697,17 @@ async fn build_one(
 	// substitute = false - substitution here is transitive: asking the builder to
 	// substitute one output pulls that output's whole closure, so doing it per derivation turns a
 	// cheap check into an unbounded download. What gets fetched is decided by us instead, below.
-	let (valid, _) = conn
-		.partition_valid(&rooted, false)
-		.instrument(info_span!("checking outputs and inputs", drv = %node.name, on = %builder.name))
-		.await
-		.with_context(|| format!("checking {} on {}", node.name, builder.name))?;
+	let (valid, _) = try_in_span(
+		work_span!(
+			"checking outputs and inputs",
+			drv = %node.name,
+			on = %builder.name,
+			attempt = retry
+		),
+		conn.partition_valid(&rooted, false),
+	)
+	.await
+	.with_context(|| format!("checking {} on {}", node.name, builder.name))?;
 	let valid: HashSet<StorePath> = valid.into_iter().collect();
 	knowledge.learn_present(
 		Site::Builder(id),
@@ -726,16 +731,25 @@ async fn build_one(
 		// substitution into the local store on the way.
 		builder.put_conn(conn).await;
 		if !missing.is_empty() {
-			ensure(
-				fleet,
-				Dst::Builder {
-					id,
-					builder: &builder,
-				},
-				&missing,
-				TRANSFER,
-				&format!("inputs of {}", node.name),
-				run.target.as_ref(),
+			try_in_span(
+				work_span!(
+					"fetching inputs",
+					drv = %node.name,
+					on = %builder.name,
+					needed_by = %node.name,
+					attempt = retry
+				),
+				ensure(
+					fleet,
+					Dst::Builder {
+						id,
+						builder: &builder,
+					},
+					&missing,
+					TRANSFER,
+					&format!("inputs of {}", node.name),
+					run.target.as_ref(),
+				),
 			)
 			.await?;
 		}
@@ -751,7 +765,7 @@ async fn build_one(
 			builder: builder.name.clone(),
 		});
 
-		let building = info_span!("building", drv = %node.name, on = %builder.name);
+		building.record("on", display(&builder.name));
 
 		// Pooled connections outlive a single build, so the logger has to be replaced for every one
 		// of them or the lines get attributed to whichever derivation ran first.
@@ -797,7 +811,7 @@ async fn build_one(
 						.lock()
 						.expect("poison")
 						.push((phase.clone(), Instant::now()));
-					#[cfg(feature = "indicatif")]
+					#[cfg(feature = "progress")]
 					reported.pb_set_message(phase);
 				}
 				let _ = &reported;
@@ -813,7 +827,7 @@ async fn build_one(
 					(fields.first(), fields.get(1))
 					&& *expected != 0
 				{
-					#[cfg(feature = "indicatif")]
+					#[cfg(feature = "progress")]
 					{
 						reported.pb_set_length(*expected);
 						reported.pb_set_position(*done);
@@ -839,7 +853,7 @@ async fn build_one(
 		let started = Instant::now();
 		let result = conn
 			.build(drv_path, &basic, wanted, BuildMode::Normal)
-			.instrument(building)
+			.instrument(building.clone())
 			.await
 			.with_context(|| format!("building {} on {}", node.name, builder.name))?;
 		let wall = started.elapsed();
@@ -847,8 +861,9 @@ async fn build_one(
 
 		if !result.status.is_success() {
 			let mut error = format!(
-				"{} failed on {} ({:?}): {}",
-				node.name, builder.name, result.status, result.error_msg
+				"{}: {}",
+				headline(&node.name, &builder.name, result.status),
+				result.error_msg
 			);
 			for message in errors.lock().expect("poison").iter() {
 				if !result.error_msg.is_empty() && message.contains(result.error_msg.trim()) {
@@ -915,27 +930,38 @@ async fn build_one(
 			.await
 			.with_context(|| format!("uploading the outputs of {} to attic", node.name))?;
 		} else {
-			let what = format!("outputs of {}: {} -> attic", node.name, builder.name);
+			let why = format!("outputs of {}", node.name);
 			let name = node.name.clone();
 			let builder = builder.clone();
 			let attic = attic.clone();
 			let outs = outs.clone();
 			let jobs = fleet.opts.copy_jobs;
 			let uploads = fleet.uploads.clone();
-			run.spawn_upload(
-				async move {
+			let uploading =
+				work_span!("uploading", drv = %node.name, from = %builder.name, to = "attic");
+			run.spawn_upload(async move {
+				let _ = try_in_span(uploading, async move {
 					let _permit = uploads
 						.acquire_owned()
 						.await
 						.expect("the upload semaphore is never closed");
-					if let Err(e) =
-						crate::copy::reporting(&what, builder.store(), &attic, &outs, jobs).await
-					{
+					let uploaded = crate::copy::reporting(
+						&why,
+						&builder.name,
+						"attic",
+						builder.store(),
+						&attic,
+						&outs,
+						jobs,
+					)
+					.await;
+					if let Err(e) = &uploaded {
 						warn!("uploading the outputs of {name} to attic: {e:#}");
 					}
-				}
-				.instrument(info_span!("uploading", drv = %node.name)),
-			);
+					uploaded
+				})
+				.await;
+			});
 		}
 	}
 
@@ -957,9 +983,16 @@ fn phase_stats(marks: &[(String, Instant)], ended: Instant) -> Vec<PhaseStats> {
 		.collect()
 }
 
+struct Running {
+	handle: AbortHandle,
+	won: Arc<AtomicBool>,
+	span: Span,
+}
+
 pub struct Hydra {
 	fleet: Fleet,
 	gates: SingleFlight<DrvPath, ()>,
+	owners: Mutex<HashMap<DrvPath, Weak<Span>>>,
 	failures: Option<Arc<dyn FailureCache>>,
 	interest: Interest,
 	pins: Mutex<BTreeMap<u32, usize>>,
@@ -1073,9 +1106,11 @@ const EAGER_DELIVERIES: usize = 2;
 
 async fn deliver_early<'a>(run: &Run<'_>, outs: Vec<StorePath>) -> Done<'a> {
 	let _permit = run.eager.acquire().await;
-	if let Err(e) = deliver_roots(&outs, run.fleet, run.roots, run.target.as_ref())
-		.instrument(info_span!("delivering early", paths = outs.len()))
-		.await
+	if let Err(e) = try_in_span(
+		work_span!("delivering early", paths = outs.len()),
+		deliver_roots(&outs, run.fleet, run.roots, run.target.as_ref()),
+	)
+	.await
 	{
 		warn!("delivering early: {e:#}");
 	}
@@ -1148,6 +1183,7 @@ impl Hydra {
 				logs: None,
 			},
 			gates: SingleFlight::default(),
+			owners: Mutex::default(),
 			failures: None,
 			interest: Interest::default(),
 			pins: Mutex::default(),
@@ -1205,6 +1241,10 @@ impl Hydra {
 			.unwrap_or(current);
 		let eviction = knowledge.evict(keep_since);
 		let gates_forgotten = self.gates.retain(|_, _| false);
+		self.owners
+			.lock()
+			.expect("poison")
+			.retain(|_, span| span.strong_count() != 0);
 		let mut claims_forgotten = self.fleet.local.claims().forget_settled();
 		for (_, builder) in self.fleet.builders.view() {
 			claims_forgotten += builder.store().claims().forget_settled();
@@ -1240,23 +1280,33 @@ impl Hydra {
 		self
 	}
 
-	fn abort_unwanted(&self, handles: &HashMap<&DrvPath, (AbortHandle, Arc<AtomicBool>)>) {
-		for (drv, (handle, won)) in handles {
-			if !won.load(AtomicOrdering::Acquire) || !self.interest.wanted(drv) {
-				handle.abort();
+	fn abort_unwanted(&self, handles: &HashMap<&DrvPath, Running>) {
+		for (drv, running) in handles {
+			if !running.won.load(AtomicOrdering::Acquire) || !self.interest.wanted(drv) {
+				running.handle.abort();
 			}
 		}
 	}
 
-	async fn gate(&self, drv_path: &DrvPath) -> Gate {
+	async fn gate(&self, drv_path: &DrvPath, span: &Arc<Span>) -> Gate {
 		loop {
-			match self.gates.claim(drv_path) {
-				Flight::Won(guard) => return Gate::Won(guard),
-				Flight::Wait(waiter) => {
-					waiter.settled().await;
+			let waiter = {
+				let mut owners = self.owners.lock().expect("poison");
+				match self.gates.claim(drv_path) {
+					Flight::Won(guard) => {
+						owners.insert(drv_path.clone(), Arc::downgrade(span));
+						return Gate::Won(guard);
+					}
+					Flight::Wait(waiter) => {
+						if let Some(other) = owners.get(drv_path).and_then(Weak::upgrade) {
+							span.follows_from(other.id());
+						}
+						waiter
+					}
+					Flight::Done(()) => return Gate::Done,
 				}
-				Flight::Done(()) => return Gate::Done,
-			}
+			};
+			waiter.settled().await;
 		}
 	}
 
@@ -1313,17 +1363,20 @@ impl Hydra {
 		let asked = everything.len();
 		let probing = async {
 			match target {
-				Some(target) => target
-					.probe(&everything)
-					.instrument(info_span!("probing", target = target.name))
-					.await
-					.map(Some),
+				Some(target) => try_in_span(
+					work_span!("probing", on = target.name),
+					target.probe(&everything),
+				)
+				.await
+				.map(Some),
 				None => Ok(None),
 			}
 		};
 		let (located, probed) = tokio::join!(
-			self.locate(everything.clone())
-				.instrument(info_span!("locating", paths = asked)),
+			try_in_span(
+				work_span!("locating", paths = asked),
+				self.locate(everything.clone())
+			),
 			probing
 		);
 		located?;
@@ -1356,10 +1409,11 @@ impl Hydra {
 				break;
 			}
 			round += 1;
-			let hits = self
-				.probe_caches(&ask)
-				.instrument(info_span!("asking caches", round, paths = ask.len()))
-				.await;
+			let hits = in_span(
+				work_span!("asking caches", round, paths = ask.len()),
+				self.probe_caches(&ask),
+			)
+			.await;
 			debug!(
 				"cache round {round}: {} of {} candidate outputs are cached, {} derivations planned so far",
 				hits,
@@ -1409,14 +1463,13 @@ impl Hydra {
 		let probes = fleet.builders.view().into_iter().map(|(id, builder)| {
 			let ask = &ask;
 			let name = builder.name.clone();
-			async move {
+			try_in_span(work_span!("probing", builder = %name), async move {
 				let present = builder.prime_valid(ask).await?;
 				let paths: Vec<StorePath> = present.iter().cloned().collect();
 				builder.root(&paths).await?;
 				knowledge.learn(Site::Builder(id), &present, ask);
 				anyhow::Ok(())
-			}
-			.instrument(info_span!("probing", builder = %name))
+			})
 			.map(move |probed| {
 				if let Err(e) = probed {
 					warn!("{name}: not using it as a source of paths: {e:#}");
@@ -1506,7 +1559,10 @@ impl Hydra {
 		};
 
 		let plan = select! {
-			plan = self.plan(graph, &wants, target.as_ref()).instrument(info_span!("planning")) => plan?,
+			plan = try_in_span(
+				work_span!("planning"),
+				self.plan(graph, &wants, target.as_ref()),
+			) => plan?,
 			() = cancel.cancelled() => return Ok(BuildReport::cancelled(&wants)),
 		};
 		let mut interest = Some(self.interest.register(plan.builds.keys()));
@@ -1555,10 +1611,10 @@ impl Hydra {
 		inputs.dedup();
 		let sizing = until_cancelled(
 			&cancel,
-			fleet
-				.knowledge
-				.describe(&inputs, fleet)
-				.instrument(info_span!("sizing inputs", paths = inputs.len())),
+			in_span(
+				work_span!("sizing inputs", paths = inputs.len()),
+				fleet.knowledge.describe(&inputs, fleet),
+			),
 		);
 		let predicting = until_cancelled(&cancel, async {
 			let Some(previous) = previous.as_ref() else {
@@ -1576,12 +1632,30 @@ impl Hydra {
 			}
 		});
 
+		let mut spans: HashMap<&DrvPath, Span> = plan
+			.builds
+			.keys()
+			.map(|path| {
+				let name = &graph.nodes[path].name;
+				(path, work_span!("building", drv = %name, on = Empty))
+			})
+			.collect();
+		for (path, span) in &spans {
+			for dep in graph.nodes[*path].input_drvs.keys() {
+				if let Some(dependency) = spans.get(dep) {
+					span.follows_from(dependency);
+				}
+			}
+			#[cfg(feature = "progress")]
+			span.pb_start();
+		}
+
 		let building = async {
 			let mut cancelling = false;
 			let mut infra_streak = 0usize;
 			let mut aborted: Option<String> = None;
 			let mut interest_changed = self.interest.version.subscribe();
-			let mut handles: HashMap<&DrvPath, (AbortHandle, Arc<AtomicBool>)> = HashMap::new();
+			let mut handles: HashMap<&DrvPath, Running> = HashMap::new();
 			let mut deliveries: Vec<AbortHandle> = Vec::new();
 			// Not `while let Some(..) = in_flight.next()`: a taint cascade releases its dependents into `ready`
 			// without putting anything in flight, and stopping there would leave the rest of the subtree
@@ -1589,7 +1663,9 @@ impl Hydra {
 			while !order.is_drained() || !in_flight.is_empty() {
 				for path in order.take_ready() {
 					let node = &graph.nodes[path];
+					let span = spans.remove(path).expect("every planned build has a span");
 					let settled = if cancelling || aborted.is_some() {
+						span.record("cancelled", true);
 						Some(DrvOutcome::Cancelled)
 					} else if let Some(failed_dep) = order.tainted_by(path) {
 						run.emit(BuildEvent::Cancelled {
@@ -1615,10 +1691,12 @@ impl Hydra {
 					}
 					let won = Arc::new(AtomicBool::new(false));
 					let won_flag = won.clone();
+					let running_span = span.clone();
+					let span = Arc::new(span);
 					let (future, handle) = abortable(async move {
 						// Held for the whole derivation, so a second job wanting it waits here rather than
 						// building it again on another machine.
-						let gate = self.gate(path).await;
+						let gate = self.gate(path, &span).await;
 						if matches!(gate, Gate::Won(_)) {
 							won_flag.store(true, AtomicOrdering::Release);
 						}
@@ -1641,7 +1719,7 @@ impl Hydra {
 							None => {
 								let mut attempt = 1;
 								let result = loop {
-									let result = build_one(run, path, node, attempt).await;
+									let result = build_one(run, path, node, attempt, &span).await;
 									match result {
 										Err(e) if attempt < attempts && retryable(&e) => {
 											run.emit(BuildEvent::Retrying {
@@ -1669,6 +1747,18 @@ impl Hydra {
 								result
 							}
 						};
+						match &result {
+							Ok(_) => span.in_scope(|| {}),
+							Err(e) => {
+								let failure = e.downcast_ref::<BuildFailure>();
+								match failure.and_then(BuildFailure::cause_first) {
+									Some(error) => {
+										span.record("error", error);
+									}
+									None => record_error(&span, e),
+								}
+							}
+						}
 						if let Gate::Won(guard) = gate
 							&& result.is_ok()
 						{
@@ -1676,7 +1766,14 @@ impl Hydra {
 						}
 						Done::Build(path, result, waited)
 					});
-					handles.insert(path, (handle, won));
+					handles.insert(
+						path,
+						Running {
+							handle,
+							won,
+							span: running_span,
+						},
+					);
 					in_flight.push(
 						future
 							.map(move |done| done.unwrap_or(Done::Aborted(path)))
@@ -1706,7 +1803,9 @@ impl Hydra {
 				let (finished, result, waited) = match next {
 					Some(Done::Build(finished, result, waited)) => (finished, result, waited),
 					Some(Done::Aborted(finished)) => {
-						handles.remove(finished);
+						if let Some(running) = handles.remove(finished) {
+							running.span.record("cancelled", true);
+						}
 						run.emit(BuildEvent::Settled {
 							drv: finished.clone(),
 							outcome: DrvOutcome::Cancelled,

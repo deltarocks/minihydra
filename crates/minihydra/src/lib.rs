@@ -12,6 +12,7 @@ pub mod local;
 mod log;
 mod pool;
 mod schedule;
+mod span;
 mod stats;
 mod store;
 mod target;

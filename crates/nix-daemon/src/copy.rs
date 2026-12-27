@@ -12,29 +12,31 @@ use futures::stream::FuturesUnordered;
 use nix_store_path::StorePath;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::select;
-use tracing::{Instrument as _, debug, info_span, warn};
+use tracing::field::Empty;
+use tracing::{debug, info_span, warn};
 
 use crate::factory::{StoreReadFactory, StoreWriteFactory};
 use crate::path_info::PathInfo;
 use crate::single_flight::{Flight, FlightGuard, FlightWaiter, SingleFlight};
+use crate::span::try_in_span;
 use crate::store::{StoreRead, StoreWrite};
 
 /// How often a copy reports how far it has got.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
 /// How many bytes between updates of a single transfer's own progress bar.
-#[cfg(feature = "indicatif")]
+#[cfg(feature = "progress")]
 const PATH_PROGRESS_STEP: u64 = 1024 * 1024;
 
 /// Counts bytes as they are pulled out of the source.
 struct Counting<R> {
 	inner: R,
 	counter: Arc<AtomicU64>,
-	#[cfg(feature = "indicatif")]
+	#[cfg(feature = "progress")]
 	span: tracing::Span,
-	#[cfg(feature = "indicatif")]
+	#[cfg(feature = "progress")]
 	sent: u64,
-	#[cfg(feature = "indicatif")]
+	#[cfg(feature = "progress")]
 	reported: u64,
 }
 
@@ -50,9 +52,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for Counting<R> {
 			let read = buf.filled().len().saturating_sub(before);
 			if read != 0 {
 				self.counter.fetch_add(read as u64, Ordering::Relaxed);
-				#[cfg(feature = "indicatif")]
+				#[cfg(feature = "progress")]
 				{
-					use tracing_indicatif::span_ext::IndicatifSpanExt as _;
+					use goodlog_progress::SpanExt as _;
 					let this = &mut *self;
 					this.sent += read as u64;
 					if this.sent - this.reported >= PATH_PROGRESS_STEP {
@@ -480,52 +482,61 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 				info,
 			});
 			started += 1;
-			let span = info_span!("transferring", name = %info.path.base_name());
-			#[cfg(feature = "indicatif")]
+			let span = info_span!(
+				"transferring",
+				name = %info.path,
+				unit = "bytes",
+				error = Empty,
+				cancelled = Empty
+			);
+			#[cfg(feature = "progress")]
 			{
-				use tracing_indicatif::span_ext::IndicatifSpanExt as _;
+				use goodlog_progress::SpanExt as _;
 				span.pb_set_length(info.nar_size);
 			}
-			#[cfg(feature = "indicatif")]
+			#[cfg(feature = "progress")]
 			let path_span = span.clone();
 			let counter = transferred.clone();
-			in_flight.push(Box::pin(
-				async move {
-					let result = async {
-						let nar = reader
-							.nar(info)
-							.await
-							.with_context(|| format!("reading {}", info.path))?;
-						let nar = Counting {
-							inner: nar,
-							counter,
-							#[cfg(feature = "indicatif")]
-							span: path_span,
-							#[cfg(feature = "indicatif")]
-							sent: 0,
-							#[cfg(feature = "indicatif")]
-							reported: 0,
-						};
-						writer
-							.add(info, nar)
-							.await
-							.with_context(|| describe_write(info))
-					}
-					.await;
-					if result.is_ok()
-						&& let Some(guard) = guard
+			in_flight.push(Box::pin(async move {
+				let result = try_in_span(span, async {
+					let nar = reader
+						.nar(info)
+						.await
+						.with_context(|| format!("reading {}", info.path))?;
+					let nar = Counting {
+						inner: nar,
+						counter,
+						#[cfg(feature = "progress")]
+						span: path_span.clone(),
+						#[cfg(feature = "progress")]
+						sent: 0,
+						#[cfg(feature = "progress")]
+						reported: 0,
+					};
+					writer
+						.add(info, nar)
+						.await
+						.with_context(|| describe_write(info))?;
+					#[cfg(feature = "progress")]
 					{
-						guard.complete();
+						use goodlog_progress::SpanExt as _;
+						path_span.pb_set_position(info.nar_size);
 					}
-					Launched::Mine {
-						path,
-						reader,
-						writer,
-						result,
-					}
+					anyhow::Ok(())
+				})
+				.await;
+				if result.is_ok()
+					&& let Some(guard) = guard
+				{
+					guard.complete();
 				}
-				.instrument(span),
-			));
+				Launched::Mine {
+					path,
+					reader,
+					writer,
+					result,
+				}
+			}));
 		}
 
 		if in_flight.is_empty() {

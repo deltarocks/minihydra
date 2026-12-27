@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt::Debug;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,6 +13,10 @@ use nix_daemon::{
 use nix_drv::{DrvGraph, DrvNode, DrvOutput};
 use nix_store_path::{DrvPath, StorePath};
 use tokio::io::AsyncRead;
+use tracing::field::{self, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::subscriber::{DefaultGuard, NoSubscriber, set_default};
+use tracing::{Event, Metadata, Subscriber};
 
 use crate::builder::{Builder, BuilderCaps};
 use crate::failure::{BuildFailure, FailureCache};
@@ -32,6 +37,13 @@ pub enum Outcome {
 	},
 }
 
+#[derive(Clone, Copy)]
+pub enum WriteFault {
+	Refuse,
+	Reset,
+	Hang,
+}
+
 #[derive(Default)]
 pub struct FakeDaemon {
 	pub name: String,
@@ -50,6 +62,8 @@ pub struct FakeDaemon {
 	pub info_reads: Mutex<HashMap<StorePath, usize>>,
 	pub info_delay: Mutex<Option<Duration>>,
 	pub root_delay: Mutex<Option<Duration>>,
+	pub query_delay: Mutex<Option<Duration>>,
+	pub write_fault: Mutex<Option<WriteFault>>,
 	pub down: AtomicBool,
 	pub airgapped: AtomicBool,
 }
@@ -109,6 +123,15 @@ impl FakeDaemon {
 
 	pub fn slow_infos(self: &Arc<Self>, delay: Duration) -> Arc<Self> {
 		*self.info_delay.lock().expect("lock") = Some(delay);
+		self.clone()
+	}
+
+	pub fn slow_queries(&self, delay: Duration) {
+		*self.query_delay.lock().expect("lock") = Some(delay);
+	}
+
+	pub fn failing_writes(self: &Arc<Self>, fault: WriteFault) -> Arc<Self> {
+		*self.write_fault.lock().expect("lock") = Some(fault);
 		self.clone()
 	}
 
@@ -228,6 +251,10 @@ impl FakeConn {
 		substitute: bool,
 	) -> Result<Vec<StorePath>> {
 		self.0.check_up()?;
+		let delay = *self.0.query_delay.lock().expect("lock");
+		if let Some(delay) = delay {
+			tokio::time::sleep(delay).await;
+		}
 		if substitute {
 			if self.0.airgapped.load(std::sync::atomic::Ordering::SeqCst)
 				&& paths.iter().any(|path| !self.0.store.has(path))
@@ -423,7 +450,13 @@ impl StoreWrite for FakeConn {
 	}
 
 	async fn add(&mut self, info: &PathInfo, nar: impl AsyncRead + Unpin + Send) -> Result<()> {
-		self.1.add(info, nar).await
+		let fault = *self.0.write_fault.lock().expect("lock");
+		match fault {
+			Some(WriteFault::Refuse) => bail!("no space left on {}", self.0.name),
+			Some(WriteFault::Reset) => bail!("connection reset by peer on {}", self.0.name),
+			Some(WriteFault::Hang) => std::future::pending().await,
+			None => self.1.add(info, nar).await,
+		}
 	}
 }
 
@@ -666,4 +699,153 @@ impl FailureCache for MemFailureCache {
 			.expect("lock")
 			.insert(failure.drv.clone(), failure.message.clone());
 	}
+}
+
+#[derive(Default)]
+struct Fields(HashMap<&'static str, String>);
+
+impl Visit for Fields {
+	fn record_str(&mut self, field: &field::Field, value: &str) {
+		self.0.insert(field.name(), value.to_owned());
+	}
+
+	fn record_debug(&mut self, field: &field::Field, value: &dyn Debug) {
+		self.0.insert(field.name(), format!("{value:?}"));
+	}
+}
+
+struct SpanRecord {
+	name: &'static str,
+	fields: Fields,
+	follows: Vec<usize>,
+	entered: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct BuildSpan {
+	pub drv: String,
+	pub error: Option<String>,
+	pub cancelled: bool,
+	pub entered: bool,
+	pub follows: Vec<String>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Spans(Arc<Mutex<Vec<SpanRecord>>>);
+
+impl Spans {
+	pub fn capture() -> (Self, (tracing::Dispatch, DefaultGuard)) {
+		let spans = Self::default();
+		// https://github.com/tokio-rs/tracing/issues/3611
+		let second = tracing::Dispatch::new(NoSubscriber::default());
+		let guard = set_default(spans.clone());
+		(spans, (second, guard))
+	}
+
+	fn marked(&self, field: &str) -> Vec<&'static str> {
+		let spans = self.0.lock().expect("poison");
+		let mut names: Vec<&str> = spans
+			.iter()
+			.filter(|span| span.fields.0.contains_key(field))
+			.map(|span| span.name)
+			.collect();
+		names.sort_unstable();
+		names
+	}
+
+	pub fn attempts(&self, name: &str) -> Vec<(bool, Option<String>)> {
+		let spans = self.0.lock().expect("poison");
+		spans
+			.iter()
+			.filter(|span| span.name == name)
+			.map(|span| {
+				let fields = &span.fields.0;
+				(fields.contains_key("error"), fields.get("attempt").cloned())
+			})
+			.collect()
+	}
+
+	pub fn errors(&self) -> Vec<(&'static str, String)> {
+		let spans = self.0.lock().expect("poison");
+		let mut errors: Vec<(&str, String)> = spans
+			.iter()
+			.filter_map(|span| Some((span.name, span.fields.0.get("error")?.clone())))
+			.collect();
+		errors.sort_unstable();
+		errors
+	}
+
+	pub fn failed(&self) -> Vec<&'static str> {
+		self.marked("error")
+	}
+
+	pub fn cancelled(&self) -> Vec<&'static str> {
+		self.marked("cancelled")
+	}
+
+	pub fn builds(&self) -> Vec<BuildSpan> {
+		let spans = self.0.lock().expect("poison");
+		let mut builds: Vec<BuildSpan> = spans
+			.iter()
+			.filter(|span| span.name == "building")
+			.map(|span| {
+				let mut follows: Vec<String> = span
+					.follows
+					.iter()
+					.map(|at| &spans[*at])
+					.map(|span| span.fields.0["drv"].clone())
+					.collect();
+				follows.sort_unstable();
+				BuildSpan {
+					drv: span.fields.0["drv"].clone(),
+					error: span.fields.0.get("error").cloned(),
+					cancelled: span.fields.0.contains_key("cancelled"),
+					entered: span.entered,
+					follows,
+				}
+			})
+			.collect();
+		builds.sort_unstable_by(|a, b| a.drv.cmp(&b.drv));
+		builds
+	}
+}
+
+fn index(id: &Id) -> usize {
+	id.into_u64() as usize - 1
+}
+
+impl Subscriber for Spans {
+	fn enabled(&self, _: &Metadata<'_>) -> bool {
+		true
+	}
+
+	fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+		let mut fields = Fields::default();
+		attrs.record(&mut fields);
+		let mut spans = self.0.lock().expect("poison");
+		spans.push(SpanRecord {
+			name: attrs.metadata().name(),
+			fields,
+			follows: Vec::new(),
+			entered: false,
+		});
+		Id::from_u64(spans.len() as u64)
+	}
+
+	fn record(&self, id: &Id, values: &Record<'_>) {
+		values.record(&mut self.0.lock().expect("poison")[index(id)].fields);
+	}
+
+	fn record_follows_from(&self, id: &Id, follows: &Id) {
+		self.0.lock().expect("poison")[index(id)]
+			.follows
+			.push(index(follows));
+	}
+
+	fn event(&self, _: &Event<'_>) {}
+	fn enter(&self, id: &Id) {
+		self.0.lock().expect("poison")[index(id)].entered = true;
+	}
+
+	fn exit(&self, _: &Id) {}
 }

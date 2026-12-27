@@ -33,4 +33,4 @@ bindgen.workspace = true
 cxx-build.workspace = true
 
 [features]
-indicatif = ["nix-store/indicatif"]
+progress = ["nix-store/progress"]

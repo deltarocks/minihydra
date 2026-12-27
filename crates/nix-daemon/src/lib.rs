@@ -25,6 +25,7 @@ mod pds {
 #[allow(unused_imports)]
 mod pds_native;
 mod single_flight;
+mod span;
 mod store;
 #[cfg(feature = "testing")]
 pub mod testing;
@@ -44,6 +45,7 @@ pub use factory::{Cloned, StoreReadFactory, StoreWriteFactory, UnixDaemon};
 pub use log::{ActivityType, Field, LogMessage, ResultType, Verbosity};
 pub use path_info::PathInfo;
 pub use single_flight::{Flight, FlightGuard, FlightWaiter, SingleFlight};
+pub use span::{in_span, record_error, try_in_span};
 pub use store::{StoreRead, StoreWrite};
 
 #[derive(Debug, thiserror::Error)]

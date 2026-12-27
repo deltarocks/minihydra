@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use nix_daemon::{StoreReadFactory, StoreWrite as _, StoreWriteFactory};
+use nix_daemon::{StoreReadFactory, StoreWrite as _, StoreWriteFactory, try_in_span};
 use nix_remote_store::AtticCache;
 use nix_store_path::StorePath;
-use tracing::{Instrument as _, debug, info_span, warn};
+use tracing::{debug, warn};
 
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use crate::copy::{Budgeted, reporting};
 use crate::fleet::Fleet;
 use crate::knowledge::Site;
 use crate::pool::BuilderId;
+use crate::span::work_span;
 use crate::store::{BuilderStore, NEGATIVE_TTL};
 use crate::target::Target;
 
@@ -230,14 +231,16 @@ pub(crate) async fn ensure(
 				None => rest,
 			},
 			Step::DstSubstitutes => {
-				let fetched = valid_on(fleet, &dst, &rest, true)
-					.instrument(info_span!(
+				let fetched = try_in_span(
+					work_span!(
 						"substituting",
 						what = why,
 						on = dst.name(),
 						paths = rest.len()
-					))
-					.await;
+					),
+					valid_on(fleet, &dst, &rest, true),
+				)
+				.await;
 				match fetched {
 					Ok(fetched) => without(rest, &fetched),
 					Err(e) if matches!(dst, Dst::Local) => return Err(e),
@@ -286,9 +289,16 @@ pub(crate) async fn ensure(
 				if orphans.is_empty() {
 					rest
 				} else {
-					let fetched = valid_on(fleet, &Dst::Local, &orphans, true)
-						.instrument(info_span!("substituting for relay", paths = orphans.len()))
-						.await?;
+					let fetched = try_in_span(
+						work_span!(
+							"substituting for relay",
+							what = why,
+							on = "local",
+							paths = orphans.len()
+						),
+						valid_on(fleet, &Dst::Local, &orphans, true),
+					)
+					.await?;
 					if fetched.len() != orphans.len() {
 						let missing = orphans
 							.iter()
@@ -421,7 +431,9 @@ async fn from_cache<S: StoreReadFactory + Budgeted>(
 	let fetched = match dst.sink(fleet) {
 		Ok(Sink::Store(store)) => {
 			reporting(
-				&label(fleet, why, src, dst),
+				why,
+				&site_name(fleet, src),
+				dst.name(),
 				cache,
 				store,
 				&hits,
@@ -468,7 +480,9 @@ async fn via_attic(
 		bail!("the cache cannot be its own transport");
 	};
 	reporting(
-		&label(fleet, why, Site::Attic, dst),
+		why,
+		&site_name(fleet, Site::Attic),
+		dst.name(),
 		attic,
 		store,
 		paths,
@@ -503,10 +517,6 @@ fn site_name(fleet: &Fleet, site: Site) -> String {
 	}
 }
 
-fn label(fleet: &Fleet, why: &str, src: Site, dst: &Dst<'_>) -> String {
-	format!("{why}: {} -> {}", site_name(fleet, src), dst.name())
-}
-
 pub(crate) async fn copy_from(
 	fleet: &Fleet,
 	why: &str,
@@ -518,8 +528,8 @@ pub(crate) async fn copy_from(
 	let what = format!("{why}: {src_name} -> {}", dst.name());
 	let jobs = fleet.opts.copy_jobs;
 	let copied = match dst.sink(fleet)? {
-		Sink::Store(store) => reporting(&what, src, store, paths, jobs).await,
-		Sink::Attic(attic) => reporting(&what, src, attic, paths, jobs).await,
+		Sink::Store(store) => reporting(why, src_name, dst.name(), src, store, paths, jobs).await,
+		Sink::Attic(attic) => reporting(why, src_name, dst.name(), src, attic, paths, jobs).await,
 	};
 	copied.with_context(|| format!("copying {what}"))
 }
@@ -531,7 +541,7 @@ pub(crate) async fn copy(
 	dst: &Dst<'_>,
 	paths: &[StorePath],
 ) -> Result<()> {
-	let what = label(fleet, why, src, dst);
+	let from = site_name(fleet, src);
 	let jobs = fleet.opts.copy_jobs;
 	let copied = match (src, dst.sink(fleet)?) {
 		(Site::Local, _) => return copy_from(fleet, why, "local", &fleet.local, dst, paths).await,
@@ -540,15 +550,24 @@ pub(crate) async fn copy(
 			return copy_from(fleet, why, &builder.name, builder.store(), dst, paths).await;
 		}
 		(Site::Attic, Sink::Store(store)) => match fleet.attic.as_ref() {
-			Some(attic) => reporting(&what, attic, store, paths, jobs).await,
+			Some(attic) => reporting(why, &from, dst.name(), attic, store, paths, jobs).await,
 			None => bail!("no cache is configured"),
 		},
 		(Site::Substituter(index), Sink::Store(store)) => {
-			reporting(&what, &fleet.substituters[index], store, paths, jobs).await
+			reporting(
+				why,
+				&from,
+				dst.name(),
+				&fleet.substituters[index],
+				store,
+				paths,
+				jobs,
+			)
+			.await
 		}
 		(Site::Attic | Site::Substituter(_), Sink::Attic(_)) => {
 			bail!("a cache is never copied into the cache")
 		}
 	};
-	copied.with_context(|| format!("copying {what}"))
+	copied.with_context(|| format!("copying {why}: {from} -> {}", dst.name()))
 }
