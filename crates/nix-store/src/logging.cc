@@ -1,6 +1,8 @@
 #include "logging.hh"
 #include <nix/util/logging.hh>
 #include <nix/util/position.hh>
+#include <span>
+#include <utility>
 
 using namespace nix;
 
@@ -8,7 +10,7 @@ rust::Box<ErrorInfoBuilder> copy_error_info(const ErrorInfo &ei) {
   auto s = ei.msg.str();
   rust::Slice<const unsigned char> str(
       reinterpret_cast<const unsigned char *>(s.data()), s.size());
-  auto b = new_error_info(ei.level, str);
+  auto b = new_error_info(std::to_underlying(ei.level), str);
   if (!ei.traces.empty()) {
     for (auto iter = ei.traces.rbegin(); iter != ei.traces.rend(); ++iter) {
       auto msg = iter->hint.str();
@@ -31,11 +33,12 @@ rust::Box<ErrorInfoBuilder> copy_error_info(const ErrorInfo &ei) {
   return b;
 }
 
-static void add_fields(StartActivityBuilder &b, const Logger::Fields &fields) {
+static void add_fields(StartActivityBuilder &b,
+                       std::span<const Logger::Field> fields) {
   for (auto &f : fields) {
-    if (auto i = std::get_if<uint64_t>(&f.raw)) {
+    if (auto i = std::get_if<uint64_t>(&f)) {
       b.add_int_field(*i);
-    } else if (auto s = std::get_if<std::string>(&f.raw)) {
+    } else if (auto s = std::get_if<std::string>(&f)) {
       rust::Slice<const unsigned char> str(
           reinterpret_cast<const unsigned char *>(s->data()), s->size());
       b.add_string_field(str);
@@ -52,7 +55,7 @@ struct TracingLogger : Logger {
   void log(Verbosity lvl, std::string_view s) noexcept override {
     rust::Slice<const unsigned char> str(
         reinterpret_cast<const unsigned char *>(s.data()), s.size());
-    emit_log(lvl, str);
+    emit_log(std::to_underlying(lvl), str);
   }
   void logEI(const ErrorInfo &ei) noexcept override {
     auto b = copy_error_info(ei);
@@ -60,9 +63,9 @@ struct TracingLogger : Logger {
   }
 
   void startActivity(ActivityId act, Verbosity lvl, ActivityType type,
-                     const std::string &s, const Fields &fields,
+                     const std::string &s, std::span<const Field> fields,
                      ActivityId parent) noexcept override {
-    auto b = new_start_activity(act, lvl, type);
+    auto b = new_start_activity(act, std::to_underlying(lvl), type);
     add_fields(*b, fields);
     b->emit(parent, s);
   };
@@ -70,7 +73,7 @@ struct TracingLogger : Logger {
   void stopActivity(ActivityId act) noexcept override { emit_stop(act); };
 
   void result(ActivityId act, ResultType type,
-              const Fields &fields) noexcept override {
+              std::span<const Field> fields) noexcept override {
     auto b = new_start_activity(act, 0, type);
     add_fields(*b, fields);
     b->emit_result(type);

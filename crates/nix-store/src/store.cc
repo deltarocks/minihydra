@@ -1,6 +1,7 @@
 #include "store.hh"
 #include "nix-store/src/lib.rs"
 #include <nix/store/build-result.hh>
+#include <nix/store/build.hh>
 #include <nix/store/content-address.hh>
 #include <nix/store/derivations.hh>
 #include <nix/store/derived-path.hh>
@@ -93,6 +94,7 @@ CxxEnvDerivation env_derivation(Store *store, rust::Str drv_path,
     drv.args = {nixStore->printStorePath(getEnvSh)};
     if (drv.structuredAttrs) {
       drv.structuredAttrs->structuredAttrs.erase("outputChecks");
+      drv.structuredAttrs->verbatim.reset();
     } else {
       drv.env.erase("allowedReferences");
       drv.env.erase("allowedRequisites");
@@ -102,7 +104,7 @@ CxxEnvDerivation env_derivation(Store *store, rust::Str drv_path,
     drv.env.erase("name");
     drv.name += "-env";
     drv.env.emplace("name", drv.name);
-    drv.inputSrcs.insert(std::move(getEnvSh));
+    drv.inputs.insert(nix::SingleDerivedPath::Opaque{std::move(getEnvSh)});
     for (auto &[name, output] : drv.outputs) {
       if (std::holds_alternative<nix::DerivationOutput::InputAddressed>(
               output.raw) ||
@@ -111,7 +113,7 @@ CxxEnvDerivation env_derivation(Store *store, rust::Str drv_path,
         drv.env[name] = "";
       }
     }
-    drv.fillInOutputPaths(*nixStore);
+    nix::derivation::fillInOutputPaths(drv, *nixStore);
     out.drv_path =
         rust::String(nixStore->printStorePath(nixStore->writeDerivation(drv)));
   } catch (const std::exception &e) {
@@ -195,7 +197,7 @@ CxxBuildResult build_drv_outputs(Store *store, rust::Str drv_path,
     std::vector<nix::DerivedPath> reqs;
     reqs.push_back(built);
 
-    auto results = nixStore->buildPathsWithResults(reqs);
+    auto results = nixStore->getBuilder()->buildPathsWithResults(reqs);
     for (auto &r : results) {
       if (auto *failure = r.tryGetFailure()) {
         res.error = rust::String(failure->what());
@@ -229,7 +231,7 @@ CxxBuildResult substitute_paths(Store *store, rust::Str paths_joined) {
     }
 
     // Substituter miss will cause scheduler to trigger build
-    auto results = nixStore->buildPathsWithResults(reqs);
+    auto results = nixStore->getBuilder()->buildPathsWithResults(reqs);
     for (auto &r : results) {
       if (r.tryGetSuccess() == nullptr)
         continue;
