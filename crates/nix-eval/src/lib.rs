@@ -59,6 +59,7 @@ pub mod __macro_support {
 	pub use tokio::task::block_in_place;
 }
 pub mod util;
+pub mod watch;
 
 #[allow(
 	non_upper_case_globals,

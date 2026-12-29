@@ -7,6 +7,7 @@ builds derivation graphs on local and remote stores.
   daemon protocol.
 * `nix-store`, `nix-eval`: bindings to libnixstore and the evaluator, linked
   statically from the `nix` input (`overlays.nixComponents`).
+  `nix_eval::watch` reports the local paths a flake evaluation depends on.
 * `nix-remote-store`: a nix daemon reached over a remowt connection, attic and
   http binary caches.
 * `minihydra`, `nixlike`.

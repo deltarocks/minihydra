@@ -76,13 +76,16 @@ fn main() {
 	// Link nix C++ libraries for cxx
 	let include_paths = link_nix("nix-flake-c");
 
-	cxx_build::bridge("src/lib.rs")
+	cxx_build::bridges(["src/lib.rs", "src/watch.rs"])
 		.file("src/lib.cc")
+		.file("src/watch.cc")
 		.std("c++23")
 		.compile("nix-eval");
 
 	println!("cargo:rerun-if-changed=src/lib.cc");
 	println!("cargo:rerun-if-changed=src/lib.hh");
+	println!("cargo:rerun-if-changed=src/watch.cc");
+	println!("cargo:rerun-if-changed=src/watch.hh");
 
 	//
 	let mut libnix = bindgen::builder()
