@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use cxx::SharedPtr;
+use serde::{Deserialize, Serialize};
 
 use crate::{FlakeLockFlags, FlakeReference, FlakeSettings, LockedFlake, with_default_context};
 
@@ -56,7 +57,7 @@ mod ffi {
 unsafe impl Send for ffi::WatchLog {}
 unsafe impl Sync for ffi::WatchLog {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ReadKind {
 	Existence,
 	Listing,
@@ -64,13 +65,13 @@ pub enum ReadKind {
 	Tree,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SourceKind {
 	Path,
 	Git { index: Option<PathBuf> },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchSet {
 	pub reads: BTreeMap<PathBuf, ReadKind>,
 	pub sources: BTreeMap<PathBuf, SourceKind>,

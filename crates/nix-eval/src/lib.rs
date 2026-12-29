@@ -198,12 +198,30 @@ impl GlobalState {
 				c"true".as_ptr(),
 			)
 		})?;
+		for (name, value) in EVALUATOR_SETTINGS.get_or_init(Vec::new) {
+			ctx.run_in_context(|c| unsafe {
+				eval_state_builder_set_eval_setting(
+					c.cast(),
+					builder,
+					name.as_ptr(),
+					value.as_ptr(),
+				)
+			})?;
+		}
 		let state = ctx
 			.run_in_context(|c| unsafe { eval_state_build(c.cast(), builder) })
 			.map(EvalState)?;
 
 		Ok(Self { store, state })
 	}
+}
+
+static EVALUATOR_SETTINGS: OnceLock<Vec<(&'static CStr, &'static CStr)>> = OnceLock::new();
+
+pub fn configure_evaluator(settings: &[(&'static CStr, &'static CStr)]) -> Result<()> {
+	EVALUATOR_SETTINGS
+		.set(settings.to_vec())
+		.map_err(|_| anyhow!("the evaluator is already configured or in use"))
 }
 
 static GLOBAL_STATE: LazyLock<GlobalState> =
