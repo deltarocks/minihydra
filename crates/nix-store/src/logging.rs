@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Arguments;
 use std::sync::{LazyLock, Mutex};
 
@@ -7,6 +7,7 @@ use cxx::ExternType;
 #[cfg(feature = "progress")]
 use goodlog_progress::SpanExt as _;
 use nix_store_path::DrvPath;
+use tracing::field::Empty;
 use tracing::{
 	Level, Span, debug, debug_span, error, error_span, info, info_span, trace, trace_span, warn,
 	warn_span,
@@ -29,7 +30,44 @@ enum ActivityType {
 	PostBuildHook = 110,
 	BuildWaiting = 111,
 	FetchTree = 112,
+	FetchToStore = 113,
 	Stringly = 10113,
+}
+
+fn first_seen(kind: &'static str, value: u32) -> bool {
+	static SEEN: LazyLock<Mutex<HashSet<(&'static str, u32)>>> = LazyLock::new(Mutex::default);
+	SEEN.lock().expect("poison").insert((kind, value))
+}
+
+fn source_span(tree: &str, only_hashed: bool) -> Span {
+	if only_hashed {
+		debug_span!(target: "nix::trees", "hashing", tree, path = Empty)
+	} else {
+		debug_span!(target: "nix::trees", "copying", tree, path = Empty)
+	}
+}
+
+fn named_span(
+	name: &str,
+	metadata: &HashMap<String, String>,
+	into: impl FnOnce(Arguments<'_>) -> Span,
+) -> Span {
+	let get = |key: &str| metadata.get(key).map(String::as_str).unwrap_or_default();
+	match name {
+		"CopySourcePath" => source_span(get("nix.source.path"), false),
+		"HashSourcePath" => source_span(get("nix.source.path"), true),
+		"SubstitutionGoal" => {
+			let drv = parse_drv(get("nix.store.path"));
+			debug_span!(target: "nix::substitute", "obtaining", drv)
+		}
+		"FileTransferAttempt" => {
+			let file = get("url.full");
+			debug_span!(target: "nix::file-transfer", "requesting", file)
+		}
+		"QueryMissing" => debug_span!(target: "nix::remote", "querying"),
+		"WaitingForLock" => info_span!(target: "nix::lock", "waiting for lock"),
+		_ => into(format_args!("{name}")),
+	}
 }
 
 fn strip_prefix_suffix<'s, 'p>(a: &'s str, pref: &'p str, suff: &'p str) -> Option<&'s str> {
@@ -72,6 +110,7 @@ impl ActivityType {
 			ActivityType::PostBuildHook => "nix::post-build-hook",
 			ActivityType::BuildWaiting => "nix::build-waiting",
 			ActivityType::FetchTree => "nix::fetch-tree",
+			ActivityType::FetchToStore => "nix::fetch-to-store",
 			ActivityType::Stringly => "nix",
 		}
 	}
@@ -107,6 +146,9 @@ impl ActivityType {
 			(ActivityType::FileTransfer, [Str(file)]) => {
 				info_span!(target: "nix::file-transfer", "downloading", file, unit = "bytes")
 			}
+			(ActivityType::FetchToStore, [Str(tree), Int(only_hashed)]) => {
+				source_span(tree, *only_hashed != 0)
+			}
 			(ActivityType::Realise, []) => {
 				debug_span!(target: "nix::realise", "realising")
 			}
@@ -125,7 +167,7 @@ impl ActivityType {
 				let tree = s
 					.trim_start_matches("copying \"")
 					.trim_end_matches("\" to the store");
-				debug_span!(target: "nix::trees", "copying", tree)
+				source_span(tree, false)
 			}
 			(ActivityType::Unknown | ActivityType::Stringly, [])
 				if s.starts_with("copying '") && s.ends_with("' to the store") =>
@@ -133,13 +175,13 @@ impl ActivityType {
 				let tree = s
 					.trim_start_matches("copying '")
 					.trim_end_matches("' to the store");
-				debug_span!(target: "nix::trees", "copying", tree)
+				source_span(tree, false)
 			}
 			(ActivityType::Unknown | ActivityType::Stringly, [])
 				if s.starts_with("hashing '") && s.ends_with("'") =>
 			{
 				let tree = s.trim_start_matches("hashing '").trim_end_matches("'");
-				debug_span!(target: "nix::trees", "hashing", tree)
+				source_span(tree, true)
 			}
 			(ActivityType::Unknown | ActivityType::Stringly, [])
 				if s.starts_with("connecting to '") && s.ends_with("'") =>
@@ -206,9 +248,12 @@ impl ActivityType {
 			110 => Self::PostBuildHook,
 			111 => Self::BuildWaiting,
 			112 => Self::FetchTree,
+			113 => Self::FetchToStore,
 			10113 => Self::Stringly,
 			_ => {
-				warn!("unknown nix action: {v}");
+				if first_seen("activity", v) {
+					warn!("unknown nix activity: {v}");
+				}
 				Self::Unknown
 			}
 		}
@@ -226,6 +271,7 @@ enum ResultType {
 	SetExpected = 106,
 	PostBuildLogLine = 107,
 	FetchStatus = 108,
+	FetchToStore = 109,
 
 	Unknown = 999,
 }
@@ -241,11 +287,9 @@ impl ResultType {
 			106 => Self::SetExpected,
 			107 => Self::PostBuildLogLine,
 			108 => Self::FetchStatus,
+			109 => Self::FetchToStore,
 
-			_ => {
-				warn!("unknown nix result: {v}");
-				Self::Unknown
-			}
+			_ => Self::Unknown,
 		}
 	}
 }
@@ -307,7 +351,9 @@ enum FieldValue {
 struct StartActivityBuilder {
 	activity_id: u64,
 	verbosity: Verbosity,
-	typ: ActivityType,
+	typ: u32,
+	name: Option<String>,
+	metadata: HashMap<String, String>,
 	fields: Vec<FieldValue>,
 }
 impl StartActivityBuilder {
@@ -318,6 +364,21 @@ impl StartActivityBuilder {
 		let v = String::from_utf8_lossy(v);
 		self.fields.push(FieldValue::Str(v.to_string()));
 	}
+	fn set_name(&mut self, name: &[u8]) {
+		self.name = Some(String::from_utf8_lossy(name).into_owned());
+	}
+	fn add_metadata(&mut self, key: &[u8], value: &[u8]) {
+		self.metadata.insert(
+			String::from_utf8_lossy(key).into_owned(),
+			String::from_utf8_lossy(value).into_owned(),
+		);
+	}
+	fn span(&self, s: &str, into: impl FnOnce(Arguments<'_>) -> Span) -> Span {
+		match &self.name {
+			Some(name) => named_span(name, &self.metadata, into),
+			None => ActivityType::from_int(self.typ).format(&self.fields, s, into),
+		}
+	}
 	fn emit(&mut self, parent: u64, s: &str) {
 		let mut mapping = NIX_SPAN_MAPPING.lock().expect("poison");
 
@@ -326,20 +387,15 @@ impl StartActivityBuilder {
 			let _in_parent = parent.map(|p| p.enter());
 			let level: Level = self.verbosity.into();
 			if level == Level::ERROR {
-				self.typ
-					.format(&self.fields, s, |v| error_span!("action", v))
+				self.span(s, |v| error_span!("action", v))
 			} else if level == Level::WARN {
-				self.typ
-					.format(&self.fields, s, |v| warn_span!("action", v))
+				self.span(s, |v| warn_span!("action", v))
 			} else if level == Level::INFO {
-				self.typ
-					.format(&self.fields, s, |v| info_span!("action", v))
+				self.span(s, |v| info_span!("action", v))
 			} else if level == Level::DEBUG {
-				self.typ
-					.format(&self.fields, s, |v| debug_span!("action", v))
+				self.span(s, |v| debug_span!("action", v))
 			} else {
-				self.typ
-					.format(&self.fields, s, |v| trace_span!("action", v))
+				self.span(s, |v| trace_span!("action", v))
 			}
 		};
 		if !s.trim().is_empty() {
@@ -380,16 +436,23 @@ impl StartActivityBuilder {
 
 		use FieldValue::*;
 		match (&res, self.fields.as_slice()) {
-			// ResultType::FileLinked => todo!(),
-			(ResultType::BuildLogLine, [Str(s)]) => {
+			(ResultType::FileLinked | ResultType::SetExpected, _) => {}
+			(ResultType::BuildLogLine | ResultType::PostBuildLogLine, [Str(s)]) => {
 				let s = ansi_filter(s);
 				info!(target: "nix::build", "{s}");
 			}
-			// ResultType::UntrustedPath => todo!(),
-			// ResultType::CorruptedPath => todo!(),
-			// ResultType::SetPhase => todo!(),
-			(ResultType::SetExpected, [Int(act_ty), Int(_expected)]) => {
-				let _act_ty = ActivityType::from_int(*act_ty as u32);
+			(ResultType::UntrustedPath, [Str(path)]) => {
+				warn!(target: "nix", "path is not trusted: {path}");
+			}
+			(ResultType::CorruptedPath, [Str(path)]) => {
+				warn!(target: "nix", "path is corrupted: {path}");
+			}
+			(ResultType::FetchToStore, [Str(path)]) => {
+				parent.record("path", path.as_str());
+			}
+			(ResultType::FetchStatus, [Str(_status)]) => {
+				#[cfg(feature = "progress")]
+				parent.pb_set_message(&ansi_filter(_status));
 			}
 			(ResultType::SetPhase, [Str(phase)]) => {
 				// parent.pb_set_message(phase);
@@ -402,7 +465,11 @@ impl StartActivityBuilder {
 					parent.pb_set_position(*_done);
 				}
 			}
-			_ => warn!("unknown progress report: {:?}({:?})", &res, &self.fields),
+			_ => {
+				if first_seen("result", ty) {
+					warn!("unknown nix result: {ty} ({:?})", self.fields);
+				}
+			}
 		}
 	}
 }
@@ -410,7 +477,9 @@ fn new_start_activity(activity_id: u64, lvl: u32, typ: u32) -> Box<StartActivity
 	Box::new(StartActivityBuilder {
 		activity_id,
 		verbosity: Verbosity::from_int(lvl),
-		typ: ActivityType::from_int(typ),
+		typ,
+		name: None,
+		metadata: HashMap::new(),
 		fields: vec![],
 	})
 }
@@ -558,6 +627,8 @@ pub mod nix_logging_cxx {
 		fn new_start_activity(activity_id: u64, lvl: u32, typ: u32) -> Box<StartActivityBuilder>;
 		fn add_int_field(&mut self, i: u64);
 		fn add_string_field(&mut self, v: &[u8]);
+		fn set_name(&mut self, name: &[u8]);
+		fn add_metadata(&mut self, key: &[u8], value: &[u8]);
 		fn emit(&mut self, parent: u64, s: &str);
 		fn emit_result(&mut self, ty: u32);
 	}
@@ -587,4 +658,249 @@ unsafe impl ExternType for crate::raw::c_context {
 	type Id = cxx::type_id!("nix_c_context");
 
 	type Kind = cxx::kind::Opaque;
+}
+
+#[cfg(test)]
+mod tests {
+	use std::fmt::Debug;
+	use std::sync::Arc;
+
+	use tracing::field::{Field, Visit};
+	use tracing::span::{Attributes, Id, Record};
+	use tracing::subscriber::{NoSubscriber, set_default};
+	use tracing::{Dispatch, Event, Metadata, Subscriber};
+
+	use super::*;
+
+	const TALKATIVE: u32 = 4;
+
+	#[derive(Default)]
+	struct Fields(String);
+
+	impl Visit for Fields {
+		fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+			self.0.push_str(&format!(" {}={value:?}", field.name()));
+		}
+	}
+
+	#[derive(Default)]
+	struct Recorded {
+		spans: Vec<(Option<usize>, String)>,
+		entered: Vec<usize>,
+		events: Vec<(Level, String)>,
+	}
+
+	#[derive(Clone, Default)]
+	struct Capture(Arc<Mutex<Recorded>>);
+
+	impl Capture {
+		fn tree(&self) -> Vec<String> {
+			let recorded = self.0.lock().expect("poison");
+			let depth = |mut at: usize| {
+				let mut depth = 0;
+				while let Some(parent) = recorded.spans[at].0 {
+					depth += 1;
+					at = parent;
+				}
+				depth
+			};
+			(0..recorded.spans.len())
+				.map(|at| format!("{}{}", "  ".repeat(depth(at)), recorded.spans[at].1))
+				.collect()
+		}
+
+		fn warnings(&self) -> Vec<String> {
+			let recorded = self.0.lock().expect("poison");
+			recorded
+				.events
+				.iter()
+				.filter(|(level, _)| *level <= Level::WARN)
+				.map(|(_, text)| text.trim().to_owned())
+				.collect()
+		}
+	}
+
+	impl Subscriber for Capture {
+		fn enabled(&self, _: &Metadata<'_>) -> bool {
+			true
+		}
+
+		fn new_span(&self, attrs: &Attributes<'_>) -> Id {
+			let mut fields = Fields(attrs.metadata().name().to_owned());
+			attrs.record(&mut fields);
+			let mut recorded = self.0.lock().expect("poison");
+			let parent = recorded.entered.last().copied();
+			recorded.spans.push((parent, fields.0));
+			Id::from_u64(recorded.spans.len() as u64)
+		}
+
+		fn record(&self, id: &Id, values: &Record<'_>) {
+			let mut fields = Fields::default();
+			values.record(&mut fields);
+			let mut recorded = self.0.lock().expect("poison");
+			recorded.spans[id.into_u64() as usize - 1]
+				.1
+				.push_str(&fields.0);
+		}
+
+		fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+		fn event(&self, event: &Event<'_>) {
+			let mut fields = Fields::default();
+			event.record(&mut fields);
+			let mut recorded = self.0.lock().expect("poison");
+			recorded.events.push((*event.metadata().level(), fields.0));
+		}
+
+		fn enter(&self, id: &Id) {
+			let mut recorded = self.0.lock().expect("poison");
+			recorded.entered.push(id.into_u64() as usize - 1);
+		}
+
+		fn exit(&self, _: &Id) {
+			self.0.lock().expect("poison").entered.pop();
+		}
+	}
+
+	fn capture(work: impl FnOnce()) -> Capture {
+		let capture = Capture::default();
+		// https://github.com/tokio-rs/tracing/issues/3611
+		let _second = Dispatch::new(NoSubscriber::default());
+		let _guard = set_default(capture.clone());
+		work();
+		capture
+	}
+
+	fn named(id: u64, parent: u64, name: &str, metadata: &[(&str, &str)], text: &str) {
+		let mut activity = new_start_activity(id, TALKATIVE, ActivityType::Stringly as u32);
+		activity.set_name(name.as_bytes());
+		for (key, value) in metadata {
+			activity.add_metadata(key.as_bytes(), value.as_bytes());
+		}
+		activity.emit(parent, text);
+	}
+
+	fn result(id: u64, typ: u32, fields: &[&str]) {
+		let mut result = new_start_activity(id, 0, typ);
+		for field in fields {
+			result.add_string_field(field.as_bytes());
+		}
+		result.emit_result(typ);
+	}
+
+	#[test]
+	fn copied_sources_name_their_store_path() {
+		let captured = capture(|| {
+			for (id, name) in [(1001, "CopySourcePath"), (1002, "HashSourcePath")] {
+				named(id, 0, name, &[("nix.source.path", "/src/a.patch")], "text");
+				result(id, 109, &["/nix/store/x-a.patch"]);
+				emit_stop(id);
+			}
+			for only_hashed in [0, 1] {
+				let mut upstream = new_start_activity(1003, TALKATIVE, 113);
+				upstream.add_string_field(b"/src/b");
+				upstream.add_int_field(only_hashed);
+				upstream.emit(0, "text");
+				emit_stop(1003);
+			}
+			new_start_activity(1004, TALKATIVE, 0).emit(0, "copying '/src/c' to the store");
+			result(1004, 109, &["/nix/store/x-c"]);
+			emit_stop(1004);
+		});
+
+		assert_eq!(
+			captured.tree(),
+			[
+				r#"copying tree="/src/a.patch" path="/nix/store/x-a.patch""#,
+				r#"hashing tree="/src/a.patch" path="/nix/store/x-a.patch""#,
+				r#"copying tree="/src/b""#,
+				r#"hashing tree="/src/b""#,
+				r#"copying tree="/src/c" path="/nix/store/x-c""#,
+			]
+		);
+		assert!(captured.warnings().is_empty(), "{:?}", captured.warnings());
+	}
+
+	#[test]
+	fn named_activities_keep_their_place_in_the_tree() {
+		let captured = capture(|| {
+			let store_path = [("nix.store.path", "/nix/store/x-zlib")];
+			named(2001, 0, "SubstitutionGoal", &store_path, "");
+			let mut download = new_start_activity(2002, TALKATIVE, 101);
+			download.add_string_field(b"https://cache/x.nar");
+			download.emit(2001, "downloading");
+			let url = [("url.full", "https://cache/x.nar")];
+			named(2003, 2002, "FileTransferAttempt", &url, "");
+			named(2004, 0, "WaitingForLock", &[], "waiting for a lock");
+			named(2005, 0, "SomethingNew", &[("a", "b")], "");
+			for id in 2001..=2005 {
+				emit_stop(id);
+			}
+		});
+
+		assert_eq!(
+			captured.tree(),
+			[
+				r#"obtaining drv="/nix/store/x-zlib""#,
+				r#"  downloading file="https://cache/x.nar" unit="bytes""#,
+				r#"    requesting file="https://cache/x.nar""#,
+				"waiting for lock",
+				"action v=SomethingNew",
+			]
+		);
+		assert!(captured.warnings().is_empty(), "{:?}", captured.warnings());
+	}
+
+	#[test]
+	fn unknown_types_warn_once_each() {
+		let captured = capture(|| {
+			for id in 3001..3011 {
+				new_start_activity(id, TALKATIVE, 9001).emit(0, "");
+				result(id, 9002, &["/nix/store/x-a"]);
+				result(id, 9003, &[]);
+				emit_stop(id);
+			}
+		});
+
+		assert_eq!(
+			captured.warnings(),
+			[
+				"message=unknown nix activity: 9001",
+				r#"message=unknown nix result: 9002 ([Str("/nix/store/x-a")])"#,
+				"message=unknown nix result: 9003 ([])",
+			]
+		);
+	}
+
+	#[test]
+	fn other_known_results_do_not_look_unknown() {
+		let captured = capture(|| {
+			new_start_activity(4001, TALKATIVE, 105).emit(0, "");
+			let mut linked = new_start_activity(4001, 0, 100);
+			linked.add_int_field(1);
+			linked.add_int_field(2);
+			linked.emit_result(100);
+			let mut expected = new_start_activity(4001, 0, 106);
+			expected.add_int_field(9004);
+			expected.add_int_field(1);
+			expected.emit_result(106);
+			result(4001, 107, &["hook line"]);
+			result(4001, 108, &["receiving objects"]);
+			result(4001, 102, &["/nix/store/x-a"]);
+			emit_stop(4001);
+		});
+
+		assert_eq!(
+			captured.warnings(),
+			["message=path is not trusted: /nix/store/x-a"]
+		);
+		let recorded = captured.0.lock().expect("poison");
+		assert!(
+			recorded
+				.events
+				.contains(&(Level::INFO, " message=hook line".to_owned())),
+			"{:?}",
+			recorded.events
+		);
+	}
 }

@@ -33,6 +33,10 @@ rust::Box<ErrorInfoBuilder> copy_error_info(const ErrorInfo &ei) {
   return b;
 }
 
+static rust::Slice<const unsigned char> bytes(std::string_view s) {
+  return {reinterpret_cast<const unsigned char *>(s.data()), s.size()};
+}
+
 static void add_fields(StartActivityBuilder &b,
                        std::span<const Logger::Field> fields) {
   for (auto &f : fields) {
@@ -68,6 +72,18 @@ struct TracingLogger : Logger {
     auto b = new_start_activity(act, std::to_underlying(lvl), type);
     add_fields(*b, fields);
     b->emit(parent, s);
+  };
+
+  void startActivity(ActivityId act, Verbosity lvl, std::string_view name,
+                     Metadata metadata, std::string_view s,
+                     ActivityId parent) noexcept override {
+    auto b = new_start_activity(act, std::to_underlying(lvl), actStringly);
+    b->set_name(bytes(name));
+    for (auto &[key, value] : metadata) {
+      if (auto v = std::get_if<std::string>(&value))
+        b->add_metadata(bytes(key), bytes(*v));
+    }
+    b->emit(parent, std::string(s));
   };
 
   void stopActivity(ActivityId act) noexcept override { emit_stop(act); };
