@@ -11,6 +11,40 @@ builds derivation graphs on local and remote stores.
 * `nix-remote-store`: a nix daemon reached over a remowt connection, attic and
   http binary caches.
 * `minihydra`, `nixlike`.
+* `minihydra-shell`: loads the dev shell of a flake into fish, and re-evaluates
+  it in the background when a file it reads changes.
+
+== minihydra-shell
+
+On NixOS, add this flake as an input and enable the module. It installs the
+program, runs the daemon as a user service and adds the fish hook:
+
+[source,nix]
+----
+{
+  imports = [ inputs.minihydra.nixosModules.default ];
+  programs.fish.enable = true;
+  programs.minihydra-shell.enable = true;
+}
+----
+
+Elsewhere, run `minihydra-shell daemon` in your user session, and add this to
+`config.fish`:
+
+[source,fish]
+----
+minihydra-shell hook fish | source
+----
+
+In a project with a `flake.nix`, `minihydra-shell allow` shows its
+`devShells.<system>.default` and loads it once you approve. An approval is for
+that derivation: a change that gives another one asks again, and
+`minihydra-shell revoke` forgets all approvals of the project.
+
+Evaluation is pure and does not build. `allow --impure` and `allow --ifd` lift
+that for a project, which is then evaluated only when you run `allow`.
+
+== Development
 
 The dev shell has the static Nix libraries the bindings link against:
 

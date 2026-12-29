@@ -101,10 +101,10 @@
         "nixpkgs-regression": "nixpkgs-regression"
       },
       "locked": {
-        "lastModified": 1796038560,
+        "lastModified": 1798512519,
         "owner": "deltarocks",
         "repo": "nix",
-        "rev": "3fbd7d25f754a5b724443d007982026dc1279d3c",
+        "rev": "cacde049d359468222f386e66df2191cd8c5acca",
         "type": "github"
       },
       "original": {
@@ -116,15 +116,15 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1790192329,
+        "lastModified": 1798512535,
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "2aa3d1f60ea4864ff8f3baf63102d434fa3d4e45",
+        "rev": "f4c8b0f02ae4a283975a45fdcb38ba2b2dd53110",
         "type": "github"
       },
       "original": {
         "owner": "nixos",
-        "ref": "release-26.05",
+        "ref": "release-26.11",
         "repo": "nixpkgs",
         "type": "github"
       }

@@ -2,7 +2,7 @@
   description = "Nix crates and the minihydra build scheduler";
 
   inputs = {
-    nixpkgs.url = "github:nixos/nixpkgs/release-26.05";
+    nixpkgs.url = "github:nixos/nixpkgs/release-26.11";
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -44,6 +44,8 @@
       {
         imports = [ inputs.shelly.flakeModule ];
         flake = {
+          nixosModules.default = import ./nix/minihydra-shell.nix { inherit (inputs) self; };
+
           overlays.nixComponents = nixComponentsOverlay;
 
           # Used to test nix-eval bindings
@@ -71,6 +73,35 @@
               enableLibsecret = false;
             };
             craneLib = (inputs.crane.mkLib pkgs).overrideToolchain rust;
+            nixLibraries = with pkgs.nixComponents2Static; [
+              nix-expr-c
+              nix-flake-c
+              nix-fetchers-c
+              nix-store-c
+            ];
+            shellArgs = {
+              pname = "minihydra-shell";
+              inherit ((pkgs.lib.importTOML ./Cargo.toml).workspace.package) version;
+              src = pkgs.lib.fileset.toSource {
+                root = ./.;
+                fileset = pkgs.lib.fileset.unions [
+                  ./.cargo
+                  ./Cargo.lock
+                  ./Cargo.toml
+                  ./crates
+                ];
+              };
+              strictDeps = true;
+              nativeBuildInputs = [
+                pkgs.pkg-config
+                pkgs.rustPlatform.bindgenHook
+              ];
+              buildInputs = [ pkgs.openssl ] ++ nixLibraries;
+              env.PROTOC = "${pkgs.protobuf}/bin/protoc";
+              cargoExtraArgs = "--locked -p minihydra-shell";
+              doCheck = false;
+              meta.mainProgram = "minihydra-shell";
+            };
             treefmt = (inputs.treefmt-nix.lib.evalModule pkgs ./treefmt.nix).config.build;
           in
           {
@@ -81,21 +112,22 @@
                 nixComponentsOverlay
               ];
             };
+            packages.minihydra-shell = craneLib.buildPackage (
+              shellArgs // { cargoArtifacts = craneLib.buildDepsOnly shellArgs; }
+            );
             checks.formatting = treefmt.check inputs.self;
             shelly.shells.default = {
               factory = craneLib.devShell;
-              packages = with pkgs; [
-                rust
+              packages =
+                nixLibraries
+                ++ (with pkgs; [
+                  rust
 
-                pkg-config
-                openssl
-                rustPlatform.bindgenHook
-                nixComponents2Static.nix-expr-c
-                nixComponents2Static.nix-flake-c
-                nixComponents2Static.nix-fetchers-c
-                nixComponents2Static.nix-store-c
-                inputs'.nix.packages.nix
-              ];
+                  pkg-config
+                  openssl
+                  rustPlatform.bindgenHook
+                  inputs'.nix.packages.nix
+                ]);
               environment.PROTOC = "${pkgs.protobuf}/bin/protoc";
             };
             formatter = treefmt.wrapper;
