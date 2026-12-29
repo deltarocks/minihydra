@@ -47,6 +47,7 @@ use self::nix_raw::{
 
 // Contains macros helpers
 pub mod drv;
+mod evaluation;
 pub use nix_store::logging;
 #[doc(hidden)]
 pub mod macros;
@@ -211,6 +212,10 @@ impl GlobalState {
 		let state = ctx
 			.run_in_context(|c| unsafe { eval_state_build(c.cast(), builder) })
 			.map(EvalState)?;
+		#[cfg(feature = "progress")]
+		unsafe {
+			evaluation::counting::ffi::count_derivations(state.0.cast());
+		}
 
 		Ok(Self { store, state })
 	}
@@ -232,6 +237,13 @@ pub(crate) fn with_default_context<T>(
 ) -> Result<T> {
 	let state = GLOBAL_STATE.state.0;
 	nix_store::with_context(|c| f(c.cast(), state))
+}
+
+pub(crate) fn with_evaluation<T>(
+	f: impl FnOnce(*mut c_context, *mut c_eval_state) -> T,
+) -> Result<T> {
+	let _evaluation = evaluation::Evaluation::enter();
+	with_default_context(f)
 }
 
 pub struct FetchSettings(*mut fetchers_settings);
@@ -402,7 +414,7 @@ impl FlakeReference {
 		flake: &FlakeSettings,
 		lock: &FlakeLockFlags,
 	) -> Result<LockedFlake> {
-		with_default_context(|c, es| unsafe { flake_lock(c, fetch.0, flake.0, es, lock.0, self.0) })
+		with_evaluation(|c, es| unsafe { flake_lock(c, fetch.0, flake.0, es, lock.0, self.0) })
 			.map(LockedFlake)
 	}
 }
@@ -412,10 +424,8 @@ unsafe impl Sync for FlakeReference {}
 pub struct LockedFlake(*mut locked_flake);
 impl LockedFlake {
 	pub fn get_attrs(&self, settings: &mut FlakeSettings) -> Result<Value> {
-		with_default_context(|c, es| unsafe {
-			locked_flake_get_output_attrs(c, settings.0, es, self.0)
-		})
-		.map(Value)
+		with_evaluation(|c, es| unsafe { locked_flake_get_output_attrs(c, settings.0, es, self.0) })
+			.map(Value)
 	}
 }
 unsafe impl Send for LockedFlake {}
@@ -615,7 +625,7 @@ impl Value {
 	}
 	// TODO: As far as I can see, there is no way to get Thunks from nix public C api, so this function is useless
 	// fn force(&mut self, st: &mut EvalState) -> Result<()> {
-	// 	with_default_context(|c, _| unsafe { value_force(c, st.0, self.0) })?;
+	// 	with_evaluation(|c, _| unsafe { value_force(c, st.0, self.0) })?;
 	// 	Ok(())
 	// }
 	pub fn type_of(&self) -> NixType {
@@ -624,7 +634,7 @@ impl Value {
 		NixType::from_int(ty)
 	}
 	fn force(&mut self, s: *mut nix_raw::EvalState) -> Result<()> {
-		with_default_context(|c, _| unsafe { value_force(c, s, self.0) })?;
+		with_evaluation(|c, _| unsafe { value_force(c, s, self.0) })?;
 		Ok(())
 	}
 	pub fn to_string(&self) -> Result<String> {
@@ -647,8 +657,7 @@ impl Value {
 		with_default_context(|c, _| unsafe { get_bool(c, self.0) })
 	}
 	pub fn to_realised_string(&self) -> Result<RealisedString> {
-		with_default_context(|c, es| unsafe { string_realise(c, es, self.0, false) })
-			.map(RealisedString)
+		with_evaluation(|c, es| unsafe { string_realise(c, es, self.0, false) }).map(RealisedString)
 
 		// let store_paths = unsafe { nix_raw::realised_string_get_store_path_count(str) };
 		// for i in 0..store_paths {
@@ -717,10 +726,8 @@ impl Value {
 		}
 
 		name.as_field_name(|name| {
-			with_default_context(|c, es| unsafe {
-				get_attr_byname(c, self.0, es, name.as_ptr().cast())
-			})
-			.map(Self)
+			with_evaluation(|c, es| unsafe { get_attr_byname(c, self.0, es, name.as_ptr().cast()) })
+				.map(Self)
 		})
 		.with_context(|| format!("getting field {:?}", name.to_field_name()))
 	}
@@ -745,14 +752,14 @@ impl Value {
 		};
 
 		let out = Value::new_uninit();
-		with_default_context(|c, es| unsafe { value_call(c, es, function.0, v.0, out.0) })?;
+		with_evaluation(|c, es| unsafe { value_call(c, es, function.0, v.0, out.0) })?;
 
 		Ok(out)
 	}
 	pub fn eval(v: &str) -> Result<Self> {
 		let s = CString::new(v).expect("expression shouldn't have internal NULs");
 		let out = Self::new_uninit();
-		with_default_context(|c, es| unsafe {
+		with_evaluation(|c, es| unsafe {
 			expr_eval_from_string(c, es, s.as_ptr(), c"/root".as_ptr(), out.0)
 		})?;
 		Ok(out)

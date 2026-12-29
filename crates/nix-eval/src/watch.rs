@@ -7,7 +7,7 @@ use anyhow::Result;
 use cxx::SharedPtr;
 use serde::{Deserialize, Serialize};
 
-use crate::{FlakeLockFlags, FlakeReference, FlakeSettings, LockedFlake, with_default_context};
+use crate::{FlakeLockFlags, FlakeReference, FlakeSettings, LockedFlake, with_evaluation};
 
 #[cxx::bridge]
 mod ffi {
@@ -123,7 +123,7 @@ impl FlakeReference {
 		lock: &FlakeLockFlags,
 		log: &WatchLog,
 	) -> Result<LockedFlake> {
-		with_default_context(|c, es| unsafe {
+		with_evaluation(|c, es| unsafe {
 			ffi::lock_flake_watched(
 				c.cast(),
 				flake.0.cast(),

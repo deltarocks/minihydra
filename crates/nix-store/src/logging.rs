@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Arguments;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::thread::{self, ThreadId};
 
 use camino::Utf8PathBuf;
 use cxx::ExternType;
@@ -34,6 +36,8 @@ enum ActivityType {
 	Stringly = 10113,
 }
 
+const WRITING: &str = "writing derivations";
+
 fn first_seen(kind: &'static str, value: u32) -> bool {
 	static SEEN: LazyLock<Mutex<HashSet<(&'static str, u32)>>> = LazyLock::new(Mutex::default);
 	SEEN.lock().expect("poison").insert((kind, value))
@@ -65,6 +69,9 @@ fn named_span(
 			debug_span!(target: "nix::file-transfer", "requesting", file)
 		}
 		"QueryMissing" => debug_span!(target: "nix::remote", "querying"),
+		"WritingDerivations" => {
+			info_span!(target: "nix::derivations", WRITING, unit = "derivations")
+		}
 		"WaitingForLock" => info_span!(target: "nix::lock", "waiting for lock"),
 		_ => into(format_args!("{name}")),
 	}
@@ -339,6 +346,50 @@ impl Verbosity {
 	}
 }
 
+static ADOPTERS: Mutex<Vec<(u64, ThreadId, Span)>> = Mutex::new(Vec::new());
+
+/// Until it is dropped, work that nix does in threads of its own is shown in the span that was
+/// current when this was created. When several threads have one, nothing tells whose work it is, and
+/// it stays at the top.
+pub struct Adopter(Option<u64>);
+
+impl Adopter {
+	#[allow(clippy::new_without_default)]
+	pub fn new() -> Self {
+		static NEXT: AtomicU64 = AtomicU64::new(0);
+		let span = Span::current();
+		if span.is_none() {
+			return Self(None);
+		}
+		let id = NEXT.fetch_add(1, Ordering::Relaxed);
+		ADOPTERS
+			.lock()
+			.expect("poison")
+			.push((id, thread::current().id(), span));
+		Self(Some(id))
+	}
+
+	fn span() -> Option<Span> {
+		let adopters = ADOPTERS.lock().expect("poison");
+		let (_, thread, span) = adopters.last()?;
+		adopters
+			.iter()
+			.all(|(_, other, _)| other == thread)
+			.then(|| span.clone())
+	}
+}
+
+impl Drop for Adopter {
+	fn drop(&mut self) {
+		if let Some(id) = self.0 {
+			ADOPTERS
+				.lock()
+				.expect("poison")
+				.retain(|(other, ..)| *other != id);
+		}
+	}
+}
+
 static NIX_SPAN_MAPPING: LazyLock<Mutex<HashMap<u64, Span>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -383,8 +434,11 @@ impl StartActivityBuilder {
 		let mut mapping = NIX_SPAN_MAPPING.lock().expect("poison");
 
 		let span = {
-			let parent = mapping.get(&parent);
-			let _in_parent = parent.map(|p| p.enter());
+			let parent = mapping
+				.get(&parent)
+				.cloned()
+				.or_else(|| Span::current().is_none().then(Adopter::span).flatten());
+			let _in_parent = parent.as_ref().map(|p| p.enter());
 			let level: Level = self.verbosity.into();
 			if level == Level::ERROR {
 				self.span(s, |v| error_span!("action", v))
@@ -463,6 +517,9 @@ impl StartActivityBuilder {
 				{
 					parent.pb_set_length(*_expected);
 					parent.pb_set_position(*_done);
+					if parent.metadata().is_some_and(|m| m.name() == WRITING) {
+						parent.pb_set_message(&format!("{_done} of {_expected}"));
+					}
 				}
 			}
 			_ => {
@@ -669,6 +726,7 @@ mod tests {
 	use tracing::span::{Attributes, Id, Record};
 	use tracing::subscriber::{NoSubscriber, set_default};
 	use tracing::{Dispatch, Event, Metadata, Subscriber};
+	use tracing_core::span::Current;
 
 	use super::*;
 
@@ -686,6 +744,7 @@ mod tests {
 	#[derive(Default)]
 	struct Recorded {
 		spans: Vec<(Option<usize>, String)>,
+		metadata: Vec<&'static Metadata<'static>>,
 		entered: Vec<usize>,
 		events: Vec<(Level, String)>,
 	}
@@ -731,6 +790,7 @@ mod tests {
 			let mut recorded = self.0.lock().expect("poison");
 			let parent = recorded.entered.last().copied();
 			recorded.spans.push((parent, fields.0));
+			recorded.metadata.push(attrs.metadata());
 			Id::from_u64(recorded.spans.len() as u64)
 		}
 
@@ -760,9 +820,19 @@ mod tests {
 		fn exit(&self, _: &Id) {
 			self.0.lock().expect("poison").entered.pop();
 		}
+
+		fn current_span(&self) -> Current {
+			let recorded = self.0.lock().expect("poison");
+			match recorded.entered.last() {
+				Some(at) => Current::new(Id::from_u64(*at as u64 + 1), recorded.metadata[*at]),
+				None => Current::none(),
+			}
+		}
 	}
 
 	fn capture(work: impl FnOnce()) -> Capture {
+		static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+		let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
 		let capture = Capture::default();
 		// https://github.com/tokio-rs/tracing/issues/3611
 		let _second = Dispatch::new(NoSubscriber::default());
@@ -833,7 +903,13 @@ mod tests {
 			named(2003, 2002, "FileTransferAttempt", &url, "");
 			named(2004, 0, "WaitingForLock", &[], "waiting for a lock");
 			named(2005, 0, "SomethingNew", &[("a", "b")], "");
-			for id in 2001..=2005 {
+			named(2006, 0, "WritingDerivations", &[], "");
+			let mut progress = new_start_activity(2006, 0, 105);
+			for value in [1200, 7345, 0, 0] {
+				progress.add_int_field(value);
+			}
+			progress.emit_result(105);
+			for id in 2001..=2006 {
 				emit_stop(id);
 			}
 		});
@@ -846,6 +922,7 @@ mod tests {
 				r#"    requesting file="https://cache/x.nar""#,
 				"waiting for lock",
 				"action v=SomethingNew",
+				r#"writing derivations unit="derivations""#,
 			]
 		);
 		assert!(captured.warnings().is_empty(), "{:?}", captured.warnings());
@@ -901,6 +978,39 @@ mod tests {
 				.contains(&(Level::INFO, " message=hook line".to_owned())),
 			"{:?}",
 			recorded.events
+		);
+	}
+
+	#[test]
+	fn background_work_is_shown_where_it_was_started() {
+		let captured = capture(|| {
+			let background = |id| {
+				let activity = [("nix.source.path", "/src")];
+				named(id, 0, "CopySourcePath", &activity, "");
+				emit_stop(id);
+			};
+			let host = info_span!("host");
+			let adopter = host.in_scope(Adopter::new);
+			background(5001);
+			info_span!("other").in_scope(|| background(5002));
+			let other_thread = (u64::MAX, thread::spawn(|| {}).thread().id(), Span::none());
+			ADOPTERS.lock().expect("poison").insert(0, other_thread);
+			background(5003);
+			ADOPTERS.lock().expect("poison").remove(0);
+			drop(adopter);
+			background(5004);
+		});
+
+		assert_eq!(
+			captured.tree(),
+			[
+				"host",
+				r#"  copying tree="/src""#,
+				"other",
+				r#"  copying tree="/src""#,
+				r#"copying tree="/src""#,
+				r#"copying tree="/src""#,
+			]
 		);
 	}
 }

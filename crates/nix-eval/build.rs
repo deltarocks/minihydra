@@ -76,9 +76,14 @@ fn main() {
 	// Link nix C++ libraries for cxx
 	let include_paths = link_nix("nix-flake-c");
 
-	cxx_build::bridges(["src/lib.rs", "src/watch.rs"])
-		.file("src/lib.cc")
-		.file("src/watch.cc")
+	let mut bridges = vec!["src/lib.rs", "src/watch.rs"];
+	let mut sources = vec!["src/lib.cc", "src/watch.cc"];
+	if env::var_os("CARGO_FEATURE_PROGRESS").is_some() {
+		bridges.push("src/evaluation.rs");
+		sources.push("src/evaluation.cc");
+	}
+	cxx_build::bridges(bridges)
+		.files(sources)
 		.std("c++23")
 		.compile("nix-eval");
 
@@ -86,6 +91,8 @@ fn main() {
 	println!("cargo:rerun-if-changed=src/lib.hh");
 	println!("cargo:rerun-if-changed=src/watch.cc");
 	println!("cargo:rerun-if-changed=src/watch.hh");
+	println!("cargo:rerun-if-changed=src/evaluation.cc");
+	println!("cargo:rerun-if-changed=src/evaluation.hh");
 
 	//
 	let mut libnix = bindgen::builder()

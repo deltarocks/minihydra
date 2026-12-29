@@ -16,6 +16,9 @@ serde = { workspace = true, features = ["derive"] }
 tracing.workspace = true
 vte.workspace = true
 
+[dev-dependencies]
+tracing-core.workspace = true
+
 [build-dependencies]
 bindgen.workspace = true
 cxx-build.workspace = true
