@@ -2111,6 +2111,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "goodlog-prompt"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9e734bed2fd037cc13823e034ace6ee027149581d5df710c4a1ccc57250caa0"
+dependencies = [
+ "goodlog-terminal",
+ "thiserror 2.0.27",
+ "tokio",
+]
+
+[[package]]
 name = "goodlog-terminal"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4854,9 +4865,9 @@ dependencies = [
 
 [[package]]
 name = "remowt-client"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32f031fae6e71da19aa249600df5e55d74bb5c81abf4b882de30a4a6b92af473"
+checksum = "1b1cd1a2c3c0123998482d807d87e943c72456fd74514fab69dcbc1ecd49d3e0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4883,9 +4894,9 @@ dependencies = [
 
 [[package]]
 name = "remowt-endpoints"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b8f26cb6dbb1dfbc94cdaaf6cecbcae2c9b90bd8e7748141402ac1367c032e8"
+checksum = "6a772fda407ede4b1ccf56c77c6c08f4a48cd597b783d448f9f6b9c08a8123cd"
 dependencies = [
  "bifrostlink",
  "camino",
@@ -4902,9 +4913,9 @@ dependencies = [
 
 [[package]]
 name = "remowt-link-shared"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1466305d223424aa30a2fbe2d9651839757c780eae8fdbba437347613fca730"
+checksum = "32bcfbf3bb306267ec09a97d22d6e45915d43cec45a13b8dd3d938976234486b"
 dependencies = [
  "anyhow",
  "bifrostlink",
@@ -4929,9 +4940,9 @@ dependencies = [
 
 [[package]]
 name = "remowt-ui"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3df3ad13103b9f7539044ee0549f0760bc87968bde49676ad232bf3c858ca863"
+checksum = "515c5137061aa212c64846ca970e717677670b4e9b0e37403bcae32511f0108e"
 dependencies = [
  "cosmic-text",
  "kbvm",
@@ -4945,15 +4956,17 @@ dependencies = [
 
 [[package]]
 name = "remowt-ui-prompt"
-version = "0.2.4"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a0a53b53a71babfaa413306d6785d7ccd22eefb42e46bba5ef22074628f69d5"
+checksum = "f57480dbb21f0ee14d650f4406d45917a4d5f9d1465aa6c89f5a5d14c27cfa8d"
 dependencies = [
  "bifrostlink",
+ "goodlog-prompt",
  "remowt-link-shared",
  "remowt-ui",
  "tokio",
  "tracing",
+ "zbus",
 ]
 
 [[package]]
