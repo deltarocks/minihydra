@@ -1,12 +1,14 @@
 use std::ffi::CStr;
+use std::fs::read_to_string;
 use std::process::abort;
 use std::sync::mpsc::channel;
 use std::sync::{Condvar, Mutex};
-use std::thread::{sleep, spawn};
+use std::thread::{scope, sleep, spawn};
 use std::time::Duration;
 
 use anyhow::Result;
-use nix_eval::{NativeFn, ThreadRegisterGuard, Value, configure_evaluator, set_setting};
+use camino::Utf8Path;
+use nix_eval::{Measured, NativeFn, ThreadRegisterGuard, Value, configure_evaluator, set_setting};
 
 mod common;
 
@@ -104,4 +106,67 @@ fn an_error_stays_with_its_own_evaluation() {
 		"#,
 	);
 	assert_eq!(used.expect("evaluates"), 41);
+}
+
+const HOSTS: usize = 6;
+
+fn derivations(host: usize) -> usize {
+	200 + host * 10
+}
+
+fn host(host: usize) -> String {
+	let derivations = derivations(host);
+	format!(
+		r#"
+		let
+			make = i: derivation {{
+				name = "host-{host}-${{toString i}}";
+				system = "x86_64-linux";
+				builder = "/bin/sh";
+				busy = builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 2000);
+				deps = if i < 8 then [ ] else [ (builtins.elemAt all (i / 2)) (builtins.elemAt all (i / 3)) ];
+			}};
+			all = builtins.genList make {derivations};
+		in map (d: d.drvPath) all
+		"#
+	)
+}
+
+#[test]
+fn derivations_of_all_threads_count_for_their_evaluation() -> Result<()> {
+	let name = "derivations_of_all_threads_count_for_their_evaluation";
+	let Some(_store) = common::alone(name) else {
+		return Ok(());
+	};
+	configure_evaluator(&[(c"eval-cores", c"4")])?;
+	let dir = tempfile::tempdir()?;
+	let dir = Utf8Path::from_path(dir.path()).expect("utf-8");
+	Value::eval("1")?;
+	scope(|scope| {
+		for index in 0..HOSTS {
+			scope.spawn(move || {
+				let _gc = ThreadRegisterGuard::new();
+				let measured = Measured::start(dir, &format!("host-{index}"));
+				let paths: Vec<String> = Value::eval(&host(index))
+					.expect("evaluates")
+					.as_json()
+					.expect("paths");
+				assert_eq!(paths.len(), derivations(index));
+				measured.done();
+			});
+		}
+	});
+	let counted: Vec<_> = (0..HOSTS)
+		.map(|index| {
+			let file = dir.join(format!("eval/host-{index}.json"));
+			let recorded: serde_json::Value =
+				serde_json::from_str(&read_to_string(file).expect("measured")).expect("json");
+			recorded["recent"][0]["derivations"].as_u64()
+		})
+		.collect();
+	let expected: Vec<_> = (0..HOSTS)
+		.map(|index| cfg!(feature = "progress").then_some(derivations(index) as u64))
+		.collect();
+	assert_eq!(counted, expected);
+	Ok(())
 }

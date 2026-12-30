@@ -5,7 +5,7 @@ use crate::measure::Sample;
 pub(crate) struct Evaluation {
 	_adopter: Adopter,
 	#[cfg(feature = "progress")]
-	_counting: counting::Counting,
+	counting: counting::Counting,
 }
 
 impl Evaluation {
@@ -13,20 +13,20 @@ impl Evaluation {
 		Self {
 			_adopter: Adopter::new(),
 			#[cfg(feature = "progress")]
-			_counting: counting::Counting::enter(),
+			counting: counting::Counting::enter(),
 		}
 	}
 
 	/// Shows the time left on the current span, from known times of the same evaluation.
 	pub fn expect(&self, known: &[Sample]) {
 		#[cfg(feature = "progress")]
-		counting::expect(known);
+		self.counting.expect(known);
 		let _ = known;
 	}
 
 	pub fn derivations(&self) -> Option<usize> {
 		#[cfg(feature = "progress")]
-		return Some(counting::derivations());
+		return Some(self.counting.derivations());
 		#[cfg(not(feature = "progress"))]
 		None
 	}
@@ -34,10 +34,11 @@ impl Evaluation {
 
 #[cfg(feature = "progress")]
 pub(crate) mod counting {
-	use std::cell::RefCell;
 	use std::collections::HashSet;
+	use std::sync::{Arc, Mutex, MutexGuard};
 	use std::time::{Duration, Instant};
 
+	use cxx::UniquePtr;
 	use goodlog_progress::{SpanExt as _, TimeLeft};
 	use tracing::{Span, info_span};
 
@@ -53,9 +54,14 @@ pub(crate) mod counting {
 
 			type EvalState;
 			unsafe fn count_derivations(state: *mut EvalState);
+
+			type Counted;
+			fn count_here(counter: Box<Counter>) -> UniquePtr<Counted>;
+			fn current_counter() -> *const Counter;
 		}
 		extern "Rust" {
-			fn derivation_added(path: &[u8]);
+			type Counter;
+			fn added(self: &Counter, path: &[u8]);
 		}
 	}
 
@@ -101,58 +107,64 @@ pub(crate) mod counting {
 	}
 
 	struct Current {
-		depth: usize,
 		started: Instant,
 		updated: Instant,
 		seen: HashSet<Box<[u8]>>,
+		parent: Span,
 		span: Option<Span>,
 		expected: Option<Expected>,
 	}
 
-	thread_local! {
-		static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+	/// Of one evaluation, whichever threads work on it. Empty once the evaluation ended, since nix may
+	/// still finish something in the background that nobody asked for.
+	#[derive(Clone)]
+	pub(crate) struct Counter(Arc<Mutex<Option<Current>>>);
+
+	impl Counter {
+		fn lock(&self) -> MutexGuard<'_, Option<Current>> {
+			self.0.lock().expect("poison")
+		}
+
+		fn added(&self, path: &[u8]) {
+			if let Some(current) = &mut *self.lock() {
+				current.added(path);
+			}
+		}
 	}
 
-	pub(crate) struct Counting;
+	pub(crate) struct Counting {
+		counter: Counter,
+		/// Only of the outermost one.
+		counted: Option<UniquePtr<ffi::Counted>>,
+	}
 
 	impl Counting {
 		pub fn enter() -> Self {
-			CURRENT.with_borrow_mut(|current| {
-				current
-					.get_or_insert_with(|| {
-						let now = Instant::now();
-						Current {
-							depth: 0,
-							started: now,
-							updated: now,
-							seen: HashSet::new(),
-							span: None,
-							expected: None,
-						}
-					})
-					.depth += 1;
-			});
-			Self
+			if let Some(counter) = unsafe { ffi::current_counter().as_ref() } {
+				return Self {
+					counter: counter.clone(),
+					counted: None,
+				};
+			}
+			let now = Instant::now();
+			let counter = Counter(Arc::new(Mutex::new(Some(Current {
+				started: now,
+				updated: now,
+				seen: HashSet::new(),
+				parent: Span::current(),
+				span: None,
+				expected: None,
+			}))));
+			let counted = ffi::count_here(Box::new(counter.clone()));
+			Self {
+				counter,
+				counted: Some(counted),
+			}
 		}
-	}
 
-	impl Drop for Counting {
-		fn drop(&mut self) {
-			let _ended = CURRENT.with_borrow_mut(|current| {
-				let inner = current.as_mut()?;
-				inner.depth -= 1;
-				if inner.depth == 0 {
-					current.take()
-				} else {
-					None
-				}
-			});
-		}
-	}
-
-	pub(super) fn expect(known: &[Sample]) {
-		CURRENT.with_borrow_mut(|current| {
-			let current = current.as_mut().expect("an evaluation is entered");
+		pub fn expect(&self, known: &[Sample]) {
+			let mut current = self.counter.lock();
+			let Some(current) = &mut *current else { return };
 			let expected = Expected {
 				known: known.to_vec(),
 				since: Instant::now(),
@@ -161,16 +173,22 @@ pub(crate) mod counting {
 			};
 			expected.show(current.seen.len());
 			current.expected = Some(expected);
-		});
-	}
+		}
 
-	pub(super) fn derivations() -> usize {
-		CURRENT.with_borrow(|current| {
-			current.as_ref().map_or(0, |current| {
+		pub fn derivations(&self) -> usize {
+			self.counter.lock().as_ref().map_or(0, |current| {
 				let before = current.expected.as_ref().map_or(0, |it| it.counted_before);
 				current.seen.len() - before
 			})
-		})
+		}
+	}
+
+	impl Drop for Counting {
+		fn drop(&mut self) {
+			if self.counted.take().is_some() {
+				let _ended = self.counter.lock().take();
+			}
+		}
 	}
 
 	fn message(count: usize, path: &[u8]) -> String {
@@ -180,30 +198,29 @@ pub(crate) mod counting {
 		format!("{count} derivations, now {name}")
 	}
 
-	fn derivation_added(path: &[u8]) {
-		CURRENT.with_borrow_mut(|current| {
-			let Some(current) = current else { return };
-			if !current.seen.insert(path.into()) {
+	impl Current {
+		fn added(&mut self, path: &[u8]) {
+			if !self.seen.insert(path.into()) {
 				return;
 			}
 			let now = Instant::now();
-			if now - current.started < SHOWN_AFTER {
+			if now - self.started < SHOWN_AFTER {
 				return;
 			}
-			if current.span.is_some() && now - current.updated < UPDATE_EVERY {
+			if self.span.is_some() && now - self.updated < UPDATE_EVERY {
 				return;
 			}
-			current.updated = now;
-			let span = current.span.get_or_insert_with(|| {
-				let span = info_span!("instantiating");
+			self.updated = now;
+			let span = self.span.get_or_insert_with(|| {
+				let span = info_span!(parent: &self.parent, "instantiating");
 				span.in_scope(|| {});
 				span
 			});
-			span.pb_set_message(&message(current.seen.len(), path));
-			if let Some(expected) = &current.expected {
-				expected.show(current.seen.len());
+			span.pb_set_message(&message(self.seen.len(), path));
+			if let Some(expected) = &self.expected {
+				expected.show(self.seen.len());
 			}
-		});
+		}
 	}
 
 	#[cfg(test)]
