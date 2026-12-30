@@ -24,7 +24,7 @@ mod tests;
 pub use banned::check_banned;
 pub use builder::{Builder, BuilderCaps};
 pub use failure::{BuildFailure, FailureCache, FailureKind, NoBuilder};
-pub use history::{NodeHistory, PhaseHistory};
+pub use history::{NodeHistory, PhaseHistory, RecentBuild};
 pub use log::{BuildAttempt, BuildLog, LogEnd, LogSink};
 pub use pool::{BuilderGone, BuilderId};
 pub use schedule::{

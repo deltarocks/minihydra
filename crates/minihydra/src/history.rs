@@ -13,11 +13,18 @@ use crate::stats::{BuildStats, PhaseStats};
 /// High, because a derivation's cost mostly changes when the derivation itself changed,
 /// and then the old number is just stale.
 const DECAY: f64 = 0.5;
+const RECENT: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhaseHistory {
 	pub name: String,
 	pub secs: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecentBuild {
+	pub builder: String,
+	pub wall_secs: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -27,6 +34,10 @@ pub struct NodeHistory {
 	pub builds: u64,
 	#[serde(default)]
 	pub phases: Vec<PhaseHistory>,
+	#[serde(default)]
+	pub recent: Vec<RecentBuild>,
+	#[serde(default)]
+	pub nar_bytes: Option<u64>,
 }
 
 fn merge_phases(old: &[PhaseHistory], new: &[PhaseStats]) -> Vec<PhaseHistory> {
@@ -52,6 +63,16 @@ impl NodeHistory {
 	}
 }
 
+fn add_recent(mut recent: Vec<RecentBuild>, stats: &BuildStats) -> Vec<RecentBuild> {
+	recent.push(RecentBuild {
+		builder: stats.builder.clone(),
+		wall_secs: stats.wall_secs,
+	});
+	let extra = recent.len().saturating_sub(RECENT);
+	recent.drain(..extra);
+	recent
+}
+
 pub struct History {
 	dir: Option<Utf8PathBuf>,
 	/// `None` records that the file was looked for and is not there, so a package built for the
@@ -75,6 +96,10 @@ impl History {
 			dir,
 			entries: Mutex::new(HashMap::new()),
 		}
+	}
+
+	pub fn is_enabled(&self) -> bool {
+		self.dir.is_some()
 	}
 
 	fn file(dir: &Utf8Path, pname: &Pname) -> Utf8PathBuf {
@@ -121,26 +146,51 @@ impl History {
 					cpu_secs: old.cpu_secs * (1.0 - DECAY) + cpu * DECAY,
 					builds: old.builds + 1,
 					phases: merge_phases(&old.phases, &stats.phases),
+					recent: add_recent(old.recent, stats),
+					nar_bytes: old.nar_bytes,
 				},
 				None => NodeHistory {
 					wall_secs: stats.wall_secs,
 					cpu_secs: cpu,
 					builds: 1,
 					phases: merge_phases(&[], &stats.phases),
+					recent: add_recent(Vec::new(), stats),
+					nar_bytes: None,
 				},
 			};
 			entries.insert(pname.clone(), Some(updated.clone()));
 			updated
 		};
+		Self::save(dir, &pname, &updated).await;
+	}
 
-		let encoded = match serde_json::to_vec(&updated) {
+	pub async fn record_size(&self, pname: &Pname, nar_bytes: u64) {
+		let Some(dir) = self.dir.as_deref() else {
+			return;
+		};
+		let updated = {
+			let mut entries = self.entries.lock().expect("poison");
+			let Some(Some(entry)) = entries.get_mut(pname) else {
+				return;
+			};
+			if entry.nar_bytes == Some(nar_bytes) {
+				return;
+			}
+			entry.nar_bytes = Some(nar_bytes);
+			entry.clone()
+		};
+		Self::save(dir, pname, &updated).await;
+	}
+
+	async fn save(dir: &Utf8Path, pname: &Pname, entry: &NodeHistory) {
+		let encoded = match serde_json::to_vec(entry) {
 			Ok(encoded) => encoded,
 			Err(e) => {
 				warn!("encoding build history for {pname}: {e}");
 				return;
 			}
 		};
-		if let Err(e) = fs::write(Self::file(dir, &pname), encoded).await {
+		if let Err(e) = fs::write(Self::file(dir, pname), encoded).await {
 			warn!("writing build history for {pname}: {e}");
 		}
 	}
@@ -148,7 +198,7 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-	use super::{PhaseHistory, merge_phases};
+	use super::{NodeHistory, PhaseHistory, merge_phases};
 	use crate::stats::PhaseStats;
 
 	fn stats(phases: &[(&str, f64)]) -> Vec<PhaseStats> {
@@ -159,6 +209,14 @@ mod tests {
 				secs: *secs,
 			})
 			.collect()
+	}
+
+	#[test]
+	fn old_files_without_recent_builds_are_read() {
+		let old = br#"{"wall_secs":12.5,"cpu_secs":40.0,"builds":3}"#;
+		let old: NodeHistory = serde_json::from_slice(old).expect("history");
+		assert_eq!(old.wall_secs, 12.5);
+		assert!(old.recent.is_empty());
 	}
 
 	#[test]

@@ -31,6 +31,7 @@ pub enum Outcome {
 		status: BuildStatus,
 		message: String,
 	},
+	Substituted,
 	FailThenBuilt {
 		times: usize,
 		message: String,
@@ -361,10 +362,15 @@ impl FakeConn {
 			}
 		}
 
+		let mut status = BuildStatus::Built;
 		let outputs: Vec<PathInfo> = {
 			let mut builds = self.0.builds.lock().expect("lock");
 			match builds.get_mut(drv_path) {
 				None => default_outputs(drv),
+				Some(Outcome::Substituted) => {
+					status = BuildStatus::Substituted;
+					default_outputs(drv)
+				}
 				Some(Outcome::Fail { status, message }) => {
 					return Ok(failed(*status, message));
 				}
@@ -386,7 +392,7 @@ impl FakeConn {
 		}
 		self.0.built.lock().expect("lock").push(drv_path.clone());
 		Ok(BuildResult {
-			status: BuildStatus::Built,
+			status,
 			error_msg: String::new(),
 			times_built: 1,
 			is_non_deterministic: false,

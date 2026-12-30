@@ -1793,3 +1793,35 @@ async fn build_errors_start_with_the_reason_nix_gives() {
 		"{returned}"
 	);
 }
+
+fn remembering(dir: &tempfile::TempDir) -> HydraOpts {
+	let dir = dir.path().to_path_buf().try_into().expect("utf-8");
+	HydraOpts {
+		stats_dir: Some(dir),
+		..opts()
+	}
+}
+
+fn chain() -> DrvGraph {
+	graph(
+		"app-1",
+		vec![node("app-1", &["lib-1"], &[]), node("lib-1", &[], &[])],
+	)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_substituted_output_is_not_remembered_as_a_build() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let b0 = FakeDaemon::new("b0").on_build("lib-1", Outcome::Substituted);
+	let hydra = hydra(
+		&FakeDaemon::new("local"),
+		vec![builder(&b0, X86, 1).await],
+		remembering(&dir),
+	);
+	run(&hydra, &chain(), RootDest::None, &Events::default())
+		.await
+		.expect("build");
+	assert!(hydra.expected(&drv("lib-1")).await.is_none());
+	let app = hydra.expected(&drv("app-1")).await.expect("history");
+	assert_eq!(app.recent.len(), 1);
+}

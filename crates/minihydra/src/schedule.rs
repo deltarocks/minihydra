@@ -895,7 +895,7 @@ async fn build_one(
 
 		conn.set_logger(Box::new(|_| {}));
 		builder.put_conn(conn).await;
-		Step::Built(Box::new(BuildStats {
+		let stats = BuildStats {
 			name: node.name.clone(),
 			drv_path: drv_path.clone(),
 			system: node.system.clone(),
@@ -905,7 +905,11 @@ async fn build_one(
 			cpu_system_secs: secs(result.cpu_system),
 			times_built: result.times_built,
 			phases,
-		}))
+		};
+		if result.status == BuildStatus::Built {
+			fleet.history.record(&stats).await;
+		}
+		Step::Built(Box::new(stats))
 	};
 
 	knowledge.learn_present(Site::Builder(id), &outs);
@@ -1826,7 +1830,6 @@ impl Hydra {
 						run.emit(BuildEvent::Finished {
 							stats: built.clone(),
 						});
-						fleet.history.record(&built).await;
 						progress.built += 1;
 						if !cancelling
 							&& run.predicts(&finished.pname())
@@ -1936,6 +1939,18 @@ impl Hydra {
 				.any(|outcome| matches!(outcome, DrvOutcome::Failed(_)))
 		{
 			run.finish_uploads().await;
+		}
+		if fleet.history.is_enabled() {
+			for (drv, names) in &plan.builds {
+				if let Some(DrvOutcome::Built(_)) = outcomes.get(drv)
+					&& let Some(bytes) =
+						fleet
+							.knowledge
+							.nar_bytes(&output_paths(&plan.resolved, drv, names)?)
+				{
+					fleet.history.record_size(&drv.pname(), bytes).await;
+				}
+			}
 		}
 
 		Ok(BuildReport {

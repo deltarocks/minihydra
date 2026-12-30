@@ -29,4 +29,5 @@ progress = ["dep:goodlog-progress", "nix-daemon/progress"]
 [dev-dependencies]
 insta.workspace = true
 nix-daemon = { workspace = true, features = ["testing"] }
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

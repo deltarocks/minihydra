@@ -409,6 +409,13 @@ impl Knowledge {
 			})
 	}
 
+	pub fn nar_bytes(&self, paths: &[StorePath]) -> Option<u64> {
+		paths
+			.iter()
+			.map(|path| self.infos.get(path).map(|info| info.nar_size))
+			.sum()
+	}
+
 	pub fn missing_bytes(&self, roots: &[StorePath], held: impl Fn(&StorePath) -> bool) -> u64 {
 		self.infos
 			.with(|look: &dyn Fn(&StorePath) -> Option<Arc<Described>>| {
