@@ -3,6 +3,7 @@ mod builder;
 mod convert;
 mod copy;
 mod ensure;
+mod estimate;
 mod failure;
 mod fleet;
 mod graph;

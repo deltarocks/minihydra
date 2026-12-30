@@ -1810,6 +1810,77 @@ fn chain() -> DrvGraph {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_second_run_estimates_from_the_first() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let secs = Duration::from_secs;
+	for round in 0..2 {
+		let b0 = FakeDaemon::new("b0")
+			.delaying("app-1", secs(40))
+			.delaying("lib-1", secs(20));
+		let hydra = hydra(
+			&FakeDaemon::new("local"),
+			vec![builder(&b0, X86, 2).await],
+			remembering(&dir),
+		);
+		let graph = chain();
+		let events = Events::default();
+		let look = async {
+			tokio::time::sleep(secs(5)).await;
+			hydra.estimates()
+		};
+		let (report, estimates) = tokio::join!(run(&hydra, &graph, RootDest::None, &events), look);
+		report.expect("build");
+		if round == 0 {
+			assert_eq!(estimates, [None], "nothing is known before the first build");
+		} else {
+			let (likely, unknown) = estimates[0].expect("an estimate");
+			assert!((55.0..61.0).contains(&likely), "{likely}");
+			assert_eq!(unknown, 0);
+		}
+		assert!(hydra.estimates().is_empty(), "a finished run is forgotten");
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosts_share_the_slots_of_a_builder() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let secs = Duration::from_secs;
+	let one = graph("one-1", vec![node("one-1", &[], &[])]);
+	let two = graph("two-1", vec![node("two-1", &[], &[])]);
+	let mut seen = Vec::new();
+	for _ in 0..2 {
+		let b0 = FakeDaemon::new("b0")
+			.delaying("one-1", secs(30))
+			.delaying("two-1", secs(30));
+		let hydra = hydra(
+			&FakeDaemon::new("local"),
+			vec![builder(&b0, X86, 1).await],
+			remembering(&dir),
+		);
+		let events = Events::default();
+		let look = async {
+			tokio::time::sleep(secs(5)).await;
+			hydra.estimates()
+		};
+		let (first, second, estimates) = tokio::join!(
+			run(&hydra, &one, RootDest::None, &events),
+			run(&hydra, &two, RootDest::None, &events),
+			look
+		);
+		first.expect("build");
+		second.expect("build");
+		seen = estimates;
+	}
+	let mut likely: Vec<f64> = seen
+		.into_iter()
+		.map(|estimate| estimate.expect("an estimate").0)
+		.collect();
+	likely.sort_by(f64::total_cmp);
+	assert!((25.0..31.0).contains(&likely[0]), "{likely:?}");
+	assert!((55.0..61.0).contains(&likely[1]), "{likely:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_substituted_output_is_not_remembered_as_a_build() {
 	let dir = tempfile::tempdir().expect("tempdir");
 	let b0 = FakeDaemon::new("b0").on_build("lib-1", Outcome::Substituted);

@@ -61,6 +61,22 @@ impl NodeHistory {
 	pub fn cost_secs(&self) -> f64 {
 		self.wall_secs.max(self.cpu_secs).max(1.0)
 	}
+
+	pub(crate) fn wall_secs_on(&self, builder: &str) -> Vec<f64> {
+		let here: Vec<f64> = self
+			.recent
+			.iter()
+			.filter(|build| build.builder == builder)
+			.map(|build| build.wall_secs)
+			.collect();
+		if !here.is_empty() {
+			return here;
+		}
+		if self.recent.is_empty() {
+			return vec![self.wall_secs];
+		}
+		self.recent.iter().map(|build| build.wall_secs).collect()
+	}
 }
 
 fn add_recent(mut recent: Vec<RecentBuild>, stats: &BuildStats) -> Vec<RecentBuild> {
@@ -198,7 +214,7 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-	use super::{NodeHistory, PhaseHistory, merge_phases};
+	use super::{NodeHistory, PhaseHistory, RecentBuild, merge_phases};
 	use crate::stats::PhaseStats;
 
 	fn stats(phases: &[(&str, f64)]) -> Vec<PhaseStats> {
@@ -215,8 +231,25 @@ mod tests {
 	fn old_files_without_recent_builds_are_read() {
 		let old = br#"{"wall_secs":12.5,"cpu_secs":40.0,"builds":3}"#;
 		let old: NodeHistory = serde_json::from_slice(old).expect("history");
-		assert_eq!(old.wall_secs, 12.5);
-		assert!(old.recent.is_empty());
+		assert_eq!(old.wall_secs_on("b0"), [12.5]);
+	}
+
+	#[test]
+	fn times_of_the_same_builder_come_first() {
+		let recent = |builder: &str, wall_secs| RecentBuild {
+			builder: builder.to_owned(),
+			wall_secs,
+		};
+		let known = NodeHistory {
+			wall_secs: 1.0,
+			cpu_secs: 1.0,
+			builds: 2,
+			phases: Vec::new(),
+			recent: vec![recent("b0", 10.0), recent("b1", 90.0)],
+			nar_bytes: None,
+		};
+		assert_eq!(known.wall_secs_on("b1"), [90.0]);
+		assert_eq!(known.wall_secs_on("b2"), [10.0, 90.0]);
 	}
 
 	#[test]

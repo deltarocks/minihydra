@@ -34,6 +34,7 @@ use crate::builder::{
 };
 use crate::convert::to_basic;
 use crate::ensure::{Dst, PUSH_ROOTS, REALISE_LOCALLY, REALISE_ON, TRANSFER, ensure};
+use crate::estimate::{Destination, Forecast, ForecastRun, Planned, is_local, remaining_bytes};
 use crate::failure::{BuildFailure, FailureCache, FailureKind, NoBuilder, headline, plain};
 use crate::fleet::Fleet;
 use crate::graph::{Order, advance, failure_report, unbuildable_systems};
@@ -504,10 +505,14 @@ pub(crate) struct Run<'a> {
 	uploads: Mutex<Vec<JoinHandle<()>>>,
 	predicted: OnceCell<HashSet<Pname>>,
 	eager: Semaphore,
+	forecast: Option<ForecastRun<'a>>,
 }
 
 impl Run<'_> {
 	fn emit(&self, event: BuildEvent) {
+		if let (Some(forecast), BuildEvent::Settled { drv, outcome }) = (&self.forecast, &event) {
+			forecast.settled(drv, matches!(outcome, DrvOutcome::Cancelled));
+		}
 		(self.on_event)(event);
 	}
 
@@ -766,6 +771,9 @@ async fn build_one(
 		});
 
 		building.record("on", display(&builder.name));
+		if let Some(forecast) = &run.forecast {
+			forecast.started(drv_path, id, building);
+		}
 
 		// Pooled connections outlive a single build, so the logger has to be replaced for every one
 		// of them or the lines get attributed to whichever derivation ran first.
@@ -1183,6 +1191,7 @@ impl Hydra {
 				opts,
 				knowledge,
 				history,
+				forecast: Forecast::default(),
 				uploads,
 				logs: None,
 			},
@@ -1268,6 +1277,11 @@ impl Hydra {
 			gates_forgotten,
 			claims_forgotten,
 		}
+	}
+
+	#[cfg(test)]
+	pub(crate) fn estimates(&self) -> Vec<Option<(f64, usize)>> {
+		self.fleet.forecast.latest()
 	}
 
 	pub fn attic(&self) -> Option<&AtticCache> {
@@ -1570,6 +1584,35 @@ impl Hydra {
 			() = cancel.cancelled() => return Ok(BuildReport::cancelled(&wants)),
 		};
 		let mut interest = Some(self.interest.register(plan.builds.keys()));
+		let pool = fleet.builders.view();
+		let forecast = if fleet.history.is_enabled() && !plan.builds.is_empty() {
+			let planned = plan
+				.builds
+				.iter()
+				.map(|(drv, names)| {
+					let node = &graph.nodes[drv];
+					Ok(Planned {
+						drv: drv.clone(),
+						dependencies: node
+							.input_drvs
+							.keys()
+							.filter(|dep| plan.builds.contains_key(*dep))
+							.cloned()
+							.collect(),
+						inputs: inputs_of(node, &plan.resolved)?,
+						outputs: output_paths(&plan.resolved, drv, names)?,
+						accepted_by: pool
+							.iter()
+							.filter(|(_, builder)| builder.accepts(node))
+							.map(|(id, _)| *id)
+							.collect(),
+					})
+				})
+				.collect::<Result<Vec<Planned>>>()?;
+			Some(fleet.forecast.enter(planned))
+		} else {
+			None
+		};
 		let run = &Run {
 			fleet,
 			plan: &plan,
@@ -1579,6 +1622,7 @@ impl Hydra {
 			uploads: Mutex::new(Vec::new()),
 			predicted: OnceCell::new(),
 			eager: Semaphore::new(EAGER_DELIVERIES),
+			forecast,
 		};
 
 		run.emit(BuildEvent::Planned {
@@ -1588,7 +1632,6 @@ impl Hydra {
 		});
 
 		// Warn up front rather than an hour in, but do not refuse: these may all be cached.
-		let pool = fleet.builders.view();
 		let unbuildable =
 			unbuildable_systems(graph, &plan.builds, |node| accepted_by_any(&pool, node));
 		if !unbuildable.is_empty() {
@@ -1635,6 +1678,38 @@ impl Hydra {
 				Err(e) => debug!("no early delivery, the previous closure is unreadable: {e:#}"),
 			}
 		});
+
+		let ended = CancellationToken::new();
+		let estimating = async {
+			tokio::join!(sizing, predicting);
+			let Some(forecast) = &run.forecast else {
+				return;
+			};
+			forecast.load(fleet, plan.builds.keys()).await;
+			let there = |path: &StorePath| match (run.roots, &run.target) {
+				(RootDest::Store { .. }, Some(target)) => target.has(path),
+				_ => is_local(fleet, path),
+			};
+			forecast.deliver_to(Destination {
+				bandwidth: match run.roots {
+					RootDest::Store { store, .. } => Some(store.bandwidth()),
+					_ => None,
+				},
+				early: plan
+					.builds
+					.keys()
+					.filter(|drv| run.predicts(&drv.pname()))
+					.cloned()
+					.collect(),
+				remaining_bytes: remaining_bytes(
+					fleet,
+					&inputs,
+					|path| run.predicts(&path.pname()),
+					there,
+				),
+			});
+			forecast.follow(fleet, &ended).await;
+		};
 
 		let mut spans: HashMap<&DrvPath, Span> = plan
 			.builds
@@ -1895,9 +1970,10 @@ impl Hydra {
 				});
 				outcomes.insert(finished.clone(), outcome);
 			}
+			ended.cancel();
 			(cancelling, aborted)
 		};
-		let ((), (), (cancelled, aborted)) = tokio::join!(sizing, predicting, building);
+		let ((), (cancelled, aborted)) = tokio::join!(estimating, building);
 		drop(interest);
 
 		let stuck = order.stuck();
@@ -1931,13 +2007,22 @@ impl Hydra {
 		let delivery = if cancelled || roots.is_empty() {
 			Ok(())
 		} else {
-			deliver_roots(&roots, fleet, run.roots, run.target.as_ref()).await
+			let delivery = deliver_roots(&roots, fleet, run.roots, run.target.as_ref());
+			match &run.forecast {
+				Some(forecast) => forecast.during(fleet, delivery).await,
+				None => delivery.await,
+			}
 		};
 		if !cancelled
 			&& !outcomes
 				.values()
 				.any(|outcome| matches!(outcome, DrvOutcome::Failed(_)))
 		{
+			if delivery.is_ok()
+				&& let Some(forecast) = &run.forecast
+			{
+				forecast.report();
+			}
 			run.finish_uploads().await;
 		}
 		if fleet.history.is_enabled() {

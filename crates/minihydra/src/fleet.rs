@@ -7,6 +7,7 @@ use nix_store_path::StorePath;
 use tokio::sync::Semaphore;
 
 use crate::builder::Builder;
+use crate::estimate::Forecast;
 use crate::history::History;
 use crate::knowledge::{Knowledge, Site};
 use crate::log::LogSink;
@@ -22,6 +23,7 @@ pub(crate) struct Fleet {
 	pub opts: HydraOpts,
 	pub knowledge: Knowledge,
 	pub history: History,
+	pub forecast: Forecast,
 	pub uploads: Arc<Semaphore>,
 	pub logs: Option<Arc<dyn LogSink>>,
 }

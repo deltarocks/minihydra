@@ -416,6 +416,25 @@ impl Knowledge {
 			.sum()
 	}
 
+	pub fn described(&self, roots: &[StorePath]) -> Vec<(StorePath, Arc<Described>)> {
+		self.infos
+			.with(|look: &dyn Fn(&StorePath) -> Option<Arc<Described>>| {
+				let mut seen = HashSet::new();
+				let mut stack: Vec<StorePath> = roots.to_vec();
+				let mut out = Vec::new();
+				while let Some(path) = stack.pop() {
+					if !seen.insert(path.clone()) {
+						continue;
+					}
+					if let Some(entry) = look(&path) {
+						stack.extend(entry.references.iter().cloned());
+						out.push((path, entry));
+					}
+				}
+				out
+			})
+	}
+
 	pub fn missing_bytes(&self, roots: &[StorePath], held: impl Fn(&StorePath) -> bool) -> u64 {
 		self.infos
 			.with(|look: &dyn Fn(&StorePath) -> Option<Arc<Described>>| {

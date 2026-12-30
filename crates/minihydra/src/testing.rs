@@ -397,7 +397,7 @@ impl FakeConn {
 			times_built: 1,
 			is_non_deterministic: false,
 			start_time: 0,
-			stop_time: 1,
+			stop_time: delay.map_or(1, |delay| delay.as_secs().max(1)),
 			cpu_user: None,
 			cpu_system: None,
 			built_outputs,
