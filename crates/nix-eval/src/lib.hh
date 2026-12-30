@@ -9,3 +9,5 @@ void set_fetcher_setting(nix_fetchers_settings *settings, const char *setting,
 void set_lock_flags_use_registries(nix_flake_lock_flags *flags,
                                    bool follow_setting, bool value);
 }
+
+bool on_eval_worker();

@@ -1,5 +1,7 @@
 #include "nix-eval/src/lib.rs"
 #include "lib.hh"
+#include <nix/expr/eval.hh>
+#include <nix/expr/parallel-eval.hh>
 #include <nix/fetchers/fetch-settings.hh>
 #include <nix_api_fetchers.h>
 #include <nix_api_flake_internal.hh>
@@ -21,3 +23,5 @@ void set_lock_flags_use_registries(nix_flake_lock_flags *flags,
       follow_setting ? std::nullopt : std::optional<bool>(value);
 }
 }
+
+bool on_eval_worker() { return nix::Executor::amWorkerThread; }

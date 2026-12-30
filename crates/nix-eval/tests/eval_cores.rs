@@ -2,13 +2,17 @@ use std::ffi::CStr;
 use std::fs::read_to_string;
 use std::process::abort;
 use std::sync::mpsc::channel;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{scope, sleep, spawn};
 use std::time::Duration;
 
 use anyhow::Result;
 use camino::Utf8Path;
-use nix_eval::{Measured, NativeFn, ThreadRegisterGuard, Value, configure_evaluator, set_setting};
+use nix_eval::{
+	Measured, NativeFn, ThreadRegisterGuard, Value, await_in_nix, configure_evaluator, gc_now,
+	gc_register_my_thread, gc_unregister_my_thread, init_tokio_for_nix, set_setting,
+};
+use tokio::runtime::Builder;
 
 mod common;
 
@@ -62,6 +66,16 @@ fn one_free_worker() {
 	});
 }
 
+fn init_runtime() {
+	let runtime = Builder::new_multi_thread()
+		.enable_all()
+		.on_thread_start(gc_register_my_thread)
+		.on_thread_stop(gc_unregister_my_thread)
+		.build()
+		.expect("runtime");
+	init_tokio_for_nix(Arc::new(runtime));
+}
+
 fn evaluate(expression: &'static str) -> Result<i64> {
 	let (evaluated, result) = channel();
 	spawn(move || {
@@ -75,6 +89,73 @@ fn evaluate(expression: &'static str) -> Result<i64> {
 			eprintln!("the evaluation hangs");
 			abort()
 		})
+}
+
+#[test]
+fn awaiting_does_not_stop_the_worker() {
+	let Some(_store) = common::alone("awaiting_does_not_stop_the_worker") else {
+		return;
+	};
+	one_free_worker();
+	init_runtime();
+	primop(c"__secret", |arg| {
+		let arg = arg.clone();
+		let secret = await_in_nix(async move {
+			WORKER_REUSED.open();
+			tokio::time::sleep(Duration::from_millis(50)).await;
+			arg.get_field("shared")?.as_json::<i64>()
+		});
+		ALL_DONE.open();
+		Ok(secret? * 100)
+	});
+
+	let secret = evaluate(
+		r#"
+		let
+			slow = builtins.slow null;
+			shared = builtins.seq (builtins.afterSlowStarted null) (slow + 1);
+			needs = { inherit shared; };
+			secret = builtins.seq needs (builtins.secret needs);
+		in
+		builtins.seq (builtins.parallel [ (builtins.occupied null) shared secret ] slow) secret
+		"#,
+	);
+	assert_eq!(secret.expect("evaluates"), 4200);
+}
+
+#[test]
+fn many_secrets_are_awaited_at_once() {
+	let Some(_store) = common::alone("many_secrets_are_awaited_at_once") else {
+		return;
+	};
+	configure_evaluator(&[(c"eval-cores", c"4")]).expect("configure");
+	init_runtime();
+	primop(c"__secret", |arg| {
+		let arg = arg.clone();
+		await_in_nix(async move {
+			tokio::time::sleep(Duration::from_millis(2)).await;
+			let sum = arg.get_field("sum")?.as_json::<i64>()?;
+			if sum % 10 == 0 {
+				gc_now();
+			}
+			Ok(sum)
+		})
+	});
+	let sum = evaluate(
+		r#"
+		let
+			busy = i: builtins.foldl' (a: b: a + b) i (builtins.genList (x: x) 2000);
+			shared = builtins.genList (i: busy (i - i)) 7;
+			secret = i: let
+				needs = { sum = i + 0 * builtins.elemAt shared (i - i / 7 * 7) + 0 * before; };
+				before = if i < 7 then 0 else builtins.elemAt secrets (i / 7);
+			in builtins.seq needs (builtins.secret needs);
+			secrets = builtins.genList secret 300;
+		in
+		builtins.seq (builtins.toJSON secrets) (builtins.foldl' (a: b: a + b) 0 secrets)
+		"#,
+	);
+	assert_eq!(sum.expect("evaluates"), 300 * 299 / 2);
 }
 
 #[test]

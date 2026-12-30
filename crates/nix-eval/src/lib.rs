@@ -46,6 +46,7 @@ use self::nix_raw::{
 };
 
 // Contains macros helpers
+mod awaited;
 pub mod drv;
 mod evaluation;
 pub use nix_store::logging;
@@ -93,6 +94,8 @@ pub mod nix_cxx {
 			setting: *const c_char,
 			value: *const c_char,
 		);
+
+		fn on_eval_worker() -> bool;
 	}
 }
 
@@ -635,8 +638,8 @@ impl Value {
 			.expect("get_type should not fail");
 		NixType::from_int(ty)
 	}
-	fn force(&mut self, s: *mut nix_raw::EvalState) -> Result<()> {
-		with_evaluation(|c, _| unsafe { value_force(c, s, self.0) })?;
+	fn force(&self) -> Result<()> {
+		with_default_context(|c, es| unsafe { value_force(c, es, self.0) })?;
 		Ok(())
 	}
 	pub fn to_string(&self) -> Result<String> {
@@ -902,6 +905,9 @@ pub fn await_in_nix<F: Send + 'static>(f: impl Future<Output = F> + Send + 'stat
 	let runtime = TOKIO_FOR_NIX
 		.get()
 		.expect("init_tokio_for_nix was not called");
+	if nix_cxx::on_eval_worker() {
+		return awaited::suspended(move || runtime.block_on(f));
+	}
 	std::thread::spawn(move || {
 		let _gc = ThreadRegisterGuard::new();
 		runtime.block_on(f)
