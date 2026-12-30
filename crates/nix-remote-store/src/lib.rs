@@ -1,4 +1,7 @@
 mod attic;
+mod download;
+#[cfg(test)]
+mod download_tests;
 mod http;
 mod narinfo;
 mod netrc;

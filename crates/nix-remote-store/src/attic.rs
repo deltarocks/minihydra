@@ -3,19 +3,19 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::{env, io};
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use bytes::Bytes;
-use futures::{SinkExt as _, StreamExt as _, TryStreamExt as _};
+use futures::{FutureExt as _, SinkExt as _, StreamExt as _, TryStreamExt as _};
 use nix_daemon::{Claims, PathInfo, StoreRead, StoreReadFactory, StoreWrite, StoreWriteFactory};
 use nix_store_path::StorePath;
 use reqwest::header::{HeaderMap, HeaderValue};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
-use tokio_util::io::StreamReader;
 use tracing::debug;
 
-use crate::narinfo::{Compression, NAR_STALL_TIMEOUT, NARINFO_CONCURRENCY, parse_narinfo};
+use crate::download::{Download, Patience, text};
+use crate::narinfo::{Compression, NARINFO_CONCURRENCY, parse_narinfo};
 
 pub const ENDPOINT_ENV: &str = "ATTIC_ENDPOINT";
 pub const TOKEN_ENV: &str = "ATTIC_TOKEN";
@@ -96,6 +96,7 @@ impl AtticCache {
 		headers.insert(reqwest::header::AUTHORIZATION, auth);
 
 		let http = Client::builder()
+			.http1_only()
 			.user_agent("fleet")
 			.default_headers(headers.clone())
 			.connect_timeout(Duration::from_secs(30))
@@ -107,12 +108,12 @@ impl AtticCache {
 			.context("building the attic http client")?;
 
 		let downloads = Client::builder()
+			.http1_only()
 			.user_agent("fleet")
 			.default_headers(headers)
 			.connect_timeout(Duration::from_secs(30))
 			.tcp_keepalive(Duration::from_secs(30))
 			.pool_idle_timeout(Duration::from_secs(30))
-			.read_timeout(NAR_STALL_TIMEOUT)
 			.build()
 			.context("building the attic download client")?;
 
@@ -165,23 +166,17 @@ impl AtticCache {
 
 	async fn narinfo(&self, path: &StorePath) -> Result<Option<(PathInfo, Compression)>> {
 		let hash = path.hash_part();
-		let response = self
+		let what = format!("fetching the narinfo of {path}");
+		let request = self
 			.http
-			.get(self.url(&format!("{}/{hash}.narinfo", self.cache)))
-			.timeout(Duration::from_secs(120))
-			.send()
-			.await
-			.with_context(|| format!("fetching the narinfo of {path}"))?;
-		if response.status() == StatusCode::NOT_FOUND {
+			.get(self.url(&format!("{}/{hash}.narinfo", self.cache)));
+		let (status, body) = text(request, Patience::default(), what.clone()).await?;
+		if status == StatusCode::NOT_FOUND {
 			return Ok(None);
 		}
-		let response = check(response)
-			.await
-			.with_context(|| format!("fetching the narinfo of {path}"))?;
-		let body = response
-			.text()
-			.await
-			.with_context(|| format!("reading the narinfo of {path}"))?;
+		if !status.is_success() {
+			return Err(refused(status, &body).context(what));
+		}
 		let parsed = parse_narinfo(path, &body)?;
 		Ok(Some((parsed.info, parsed.compression)))
 	}
@@ -204,18 +199,21 @@ async fn check(response: reqwest::Response) -> Result<reqwest::Response> {
 	if status.is_success() {
 		return Ok(response);
 	}
-	let body = response.text().await.unwrap_or_default();
-	if let Ok(error) = serde_json::from_str::<ErrorResponse>(&body) {
-		if status == StatusCode::UNAUTHORIZED {
-			bail!(
-				"attic rejected the token ({}): {}; note that a missing cache is also reported as unauthorized",
-				error.error,
-				error.message
-			);
-		}
-		bail!("attic returned {}: {}", error.error, error.message);
+	Err(refused(status, &response.text().await.unwrap_or_default()))
+}
+
+fn refused(status: StatusCode, body: &str) -> anyhow::Error {
+	let Ok(error) = serde_json::from_str::<ErrorResponse>(body) else {
+		return anyhow!("attic returned {status}: {body}");
+	};
+	if status == StatusCode::UNAUTHORIZED {
+		return anyhow!(
+			"attic rejected the token ({}): {}; note that a missing cache is also reported as unauthorized",
+			error.error,
+			error.message
+		);
 	}
-	bail!("attic returned {status}: {body}");
+	anyhow!("attic returned {}: {}", error.error, error.message)
 }
 
 impl StoreRead for AtticCache {
@@ -288,18 +286,15 @@ impl StoreRead for AtticCache {
 		};
 
 		let hash = info.path.hash_part();
-		let response = self
-			.downloads
-			.get(self.url(&format!("{}/nar/{hash}.nar", self.cache)))
-			.send()
-			.await
-			.with_context(|| format!("fetching the nar of {}", info.path))?;
-		let response = check(response)
-			.await
-			.with_context(|| format!("fetching the nar of {}", info.path))?;
-
-		let body = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
-		Ok(compression.decode(body))
+		let download = Download::start(
+			self.downloads
+				.get(self.url(&format!("{}/nar/{hash}.nar", self.cache))),
+			Patience::default(),
+			format!("fetching the nar of {}", info.path),
+			|response| check(response).boxed(),
+		)
+		.await?;
+		Ok(download.unpack(compression))
 	}
 }
 

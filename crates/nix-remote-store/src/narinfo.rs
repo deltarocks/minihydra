@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use anyhow::{Context as _, Result, bail, ensure};
 use async_compression::tokio::bufread::{BrotliDecoder, BzDecoder, XzDecoder, ZstdDecoder};
 use nix_daemon::PathInfo;
@@ -7,7 +5,6 @@ use nix_store_path::{DrvPath, StorePath};
 use tokio::io::{AsyncBufRead, AsyncRead};
 
 pub(crate) const NARINFO_CONCURRENCY: usize = 16;
-pub(crate) const NAR_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Compression {

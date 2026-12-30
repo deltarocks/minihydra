@@ -486,6 +486,7 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 				"transferring",
 				name = %info.path,
 				unit = "bytes",
+				retry = Empty,
 				error = Empty,
 				cancelled = Empty
 			);

@@ -3508,6 +3508,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-core",
 ]
 
 [[package]]

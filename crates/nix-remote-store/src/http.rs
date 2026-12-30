@@ -1,19 +1,16 @@
 use std::collections::{HashMap, HashSet};
-use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
-use futures::{StreamExt as _, TryStreamExt as _};
+use anyhow::{Context as _, Result, anyhow, bail};
+use futures::{FutureExt as _, StreamExt as _, TryStreamExt as _};
 use nix_daemon::{PathInfo, StoreRead, StoreReadFactory};
 use nix_store_path::StorePath;
 use reqwest::{Client, StatusCode};
 use tokio::io::AsyncRead;
-use tokio_util::io::StreamReader;
 
-use crate::narinfo::{
-	Compression, NAR_STALL_TIMEOUT, NARINFO_CONCURRENCY, ParsedNarInfo, parse_narinfo,
-};
+use crate::download::{Download, Patience, text};
+use crate::narinfo::{Compression, NARINFO_CONCURRENCY, ParsedNarInfo, parse_narinfo};
 use crate::netrc::{Credentials, Netrc};
 
 #[derive(Default)]
@@ -26,6 +23,9 @@ struct Known {
 #[derive(Clone)]
 pub struct HttpCache {
 	http: Client,
+	/// Without HTTP/2, where one transfer that nobody reads stops all others on its connection.
+	downloads: Client,
+	pub(crate) patience: Patience,
 	endpoint: String,
 	credentials: Option<Credentials>,
 	known: Arc<Mutex<Known>>,
@@ -40,31 +40,29 @@ impl HttpCache {
 		}
 		let url = reqwest::Url::parse(&endpoint).with_context(|| format!("parsing {endpoint}"))?;
 		let credentials = url.host_str().and_then(|host| netrc.lookup(host));
-		let http = Client::builder()
-			.user_agent("fleet")
-			.connect_timeout(Duration::from_secs(30))
-			.tcp_keepalive(Duration::from_secs(30))
-			.pool_idle_timeout(Duration::from_secs(30))
-			.read_timeout(NAR_STALL_TIMEOUT)
-			.build()
-			.with_context(|| format!("building the http client for {endpoint}"))?;
+		let client = || {
+			Client::builder()
+				.user_agent("fleet")
+				.connect_timeout(Duration::from_secs(30))
+				.tcp_keepalive(Duration::from_secs(30))
+				.pool_idle_timeout(Duration::from_secs(30))
+		};
+		let building = || format!("building the http client for {endpoint}");
 		let mut cache = Self {
-			http,
+			http: client().build().with_context(building)?,
+			downloads: client().http1_only().build().with_context(building)?,
+			patience: Patience::default(),
 			endpoint,
 			credentials,
 			known: Arc::default(),
 			priority: 0,
 		};
-		let info = cache
-			.get(format!("{}nix-cache-info", cache.endpoint))
-			.timeout(Duration::from_secs(30))
-			.send()
-			.await
-			.and_then(|response| response.error_for_status())
-			.with_context(|| format!("fetching nix-cache-info from {}", cache.endpoint()))?
-			.text()
-			.await
-			.with_context(|| format!("reading nix-cache-info from {}", cache.endpoint()))?;
+		let what = format!("fetching nix-cache-info from {}", cache.endpoint());
+		let request = cache.get(&cache.http, "nix-cache-info");
+		let (status, info) = text(request, cache.patience, what.clone()).await?;
+		if !status.is_success() {
+			bail!("{what}: the server answered {status}");
+		}
 		for (name, value) in info.lines().filter_map(|line| line.split_once(':')) {
 			if name == "Priority" {
 				cache.priority = value.trim().parse().with_context(|| {
@@ -89,8 +87,8 @@ impl HttpCache {
 			.expect("the known paths are never poisoned")
 	}
 
-	fn get(&self, url: String) -> reqwest::RequestBuilder {
-		let request = self.http.get(url);
+	fn get(&self, client: &Client, file: &str) -> reqwest::RequestBuilder {
+		let request = client.get(format!("{}{file}", self.endpoint));
 		match &self.credentials {
 			Some(credentials) => {
 				request.basic_auth(&credentials.login, credentials.password.as_ref())
@@ -100,27 +98,16 @@ impl HttpCache {
 	}
 
 	async fn narinfo(&self, path: &StorePath) -> Result<Option<ParsedNarInfo>> {
-		let hash = path.hash_part();
-		let response = self
-			.get(format!("{}{hash}.narinfo", self.endpoint))
-			.timeout(Duration::from_secs(120))
-			.send()
-			.await
-			.with_context(|| format!("fetching the narinfo of {path} from {}", self.endpoint()))?;
+		let request = self.get(&self.http, &format!("{}.narinfo", path.hash_part()));
+		let what = format!("fetching the narinfo of {path} from {}", self.endpoint());
+		let (status, body) = text(request, self.patience, what.clone()).await?;
 		// S3-backed caches answer 403 for keys that do not exist, so both mean "not here".
-		if matches!(
-			response.status(),
-			StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
-		) {
+		if matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
 			return Ok(None);
 		}
-		let response = response
-			.error_for_status()
-			.with_context(|| format!("fetching the narinfo of {path} from {}", self.endpoint()))?;
-		let body = response
-			.text()
-			.await
-			.with_context(|| format!("reading the narinfo of {path}"))?;
+		if !status.is_success() {
+			bail!("{what}: the server answered {status}");
+		}
 		parse_narinfo(path, &body).map(Some)
 	}
 
@@ -231,19 +218,14 @@ impl StoreRead for HttpCache {
 			}
 		};
 
-		let response = self
-			.get(format!("{}{url}", self.endpoint))
-			.send()
-			.await
-			.with_context(|| {
-				format!("fetching the nar of {} from {}", info.path, self.endpoint())
-			})?;
-		let response = response.error_for_status().with_context(|| {
-			format!("fetching the nar of {} from {}", info.path, self.endpoint())
-		})?;
-
-		let body = StreamReader::new(response.bytes_stream().map_err(io::Error::other));
-		Ok(compression.decode(body))
+		let download = Download::start(
+			self.get(&self.downloads, &url),
+			self.patience,
+			format!("fetching the nar of {} from {}", info.path, self.endpoint()),
+			|response| async move { Ok(response.error_for_status()?) }.boxed(),
+		)
+		.await?;
+		Ok(download.unpack(compression))
 	}
 }
 
