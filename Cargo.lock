@@ -1951,9 +1951,9 @@ dependencies = [
 
 [[package]]
 name = "goodlog-prompt"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0dded89c7c73a76b29d70e0e876b8cd95625ad268fddabd6630712d975e09426"
+checksum = "be3b91b0c47adbbdc5594e813982b606e4cd3d9338cb70c9685257621190f41e"
 dependencies = [
  "goodlog-terminal",
  "thiserror 2.0.27",
