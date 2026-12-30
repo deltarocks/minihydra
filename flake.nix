@@ -118,16 +118,13 @@
             checks.formatting = treefmt.check inputs.self;
             shelly.shells.default = {
               factory = craneLib.devShell;
-              packages =
-                nixLibraries
-                ++ (with pkgs; [
-                  rust
+              packages = with pkgs; [
+                rust
 
-                  pkg-config
-                  openssl
-                  rustPlatform.bindgenHook
-                  inputs'.nix.packages.nix
-                ]);
+                pkg-config
+                rustPlatform.bindgenHook
+              ];
+              buildInputs = [ pkgs.openssl ] ++ nixLibraries;
               environment.PROTOC = "${pkgs.protobuf}/bin/protoc";
             };
             formatter = treefmt.wrapper;

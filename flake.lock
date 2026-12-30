@@ -19,10 +19,10 @@
     },
     "crane": {
       "locked": {
-        "lastModified": 1789760033,
+        "lastModified": 1797626930,
         "owner": "ipetkov",
         "repo": "crane",
-        "rev": "73b980519cefc727a5f6cc8e5c0947a2f9be6edd",
+        "rev": "d34be037e76a38deabf3b0e5605781e667f806f0",
         "type": "github"
       },
       "original": {
@@ -54,10 +54,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1788450739,
+        "lastModified": 1796169493,
         "owner": "hercules-ci",
         "repo": "flake-parts",
-        "rev": "31729ca8cbdb4fa927b34e5f4353e6a83f39e993",
+        "rev": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
         "type": "github"
       },
       "original": {
@@ -101,10 +101,10 @@
         "nixpkgs-regression": "nixpkgs-regression"
       },
       "locked": {
-        "lastModified": 1798512519,
+        "lastModified": 1798596009,
         "owner": "deltarocks",
         "repo": "nix",
-        "rev": "cacde049d359468222f386e66df2191cd8c5acca",
+        "rev": "4b349f8eb87446ba3936eef4d00e6e1c536844f5",
         "type": "github"
       },
       "original": {
@@ -116,10 +116,10 @@
     },
     "nixpkgs": {
       "locked": {
-        "lastModified": 1798512535,
+        "lastModified": 1798592683,
         "owner": "nixos",
         "repo": "nixpkgs",
-        "rev": "f4c8b0f02ae4a283975a45fdcb38ba2b2dd53110",
+        "rev": "a7543f9f9b56e7896f83f52c10704baeda6b1dd9",
         "type": "github"
       },
       "original": {
@@ -179,10 +179,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1790407471,
+        "lastModified": 1798535976,
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "4e9bb05a9ab6c37dc74c22974ebed6e36dc73eb2",
+        "rev": "1f26bb4b0f4cecf7c26719a27b80a581808b037b",
         "type": "github"
       },
       "original": {
@@ -193,10 +193,10 @@
     },
     "shelly": {
       "locked": {
-        "lastModified": 1756323923,
+        "lastModified": 1793404176,
         "owner": "CertainLach",
         "repo": "shelly",
-        "rev": "b5dd29a500db04f54a9f1c2bf81cdd84df8b0cd7",
+        "rev": "69940450091885fab17a5e6e06428a2d3edfd4c0",
         "type": "github"
       },
       "original": {
@@ -212,10 +212,10 @@
         ]
       },
       "locked": {
-        "lastModified": 1786901030,
+        "lastModified": 1798583734,
         "owner": "numtide",
         "repo": "treefmt-nix",
-        "rev": "27b3b12a8e6375f28ebe122f07d230ca5459bbfa",
+        "rev": "92832c14a6cf82a569141f2b3399acf114c16d33",
         "type": "github"
       },
       "original": {
