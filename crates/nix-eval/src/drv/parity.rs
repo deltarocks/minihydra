@@ -7,7 +7,9 @@ use nix_drv::{DrvGraph, DrvNode, DrvOutput, STRUCTURED_ATTRS_KEY};
 use nix_store_path::{DrvPath, StorePath};
 
 use super::{Derivation, DrvParsed, DrvParsedOutput};
-use crate::{GC_thread_is_registered, ThreadRegisterGuard, Value, eval_store, init_for_tests};
+use crate::{
+	GC_thread_is_registered, ThreadRegisterGuard, Value, common, eval_store, init_libraries,
+};
 
 fn store_path(drv_path: &DrvPath, path: &str) -> Result<StorePath> {
 	Ok(if path.starts_with('/') {
@@ -191,7 +193,9 @@ top.drvPath
 
 #[test_log::test]
 fn synthetic_closure_matches_the_c_api() -> Result<()> {
-	init_for_tests();
+	let Some(_store) = common::alone("drv::parity::synthetic_closure_matches_the_c_api") else {
+		return Ok(());
+	};
 	let _guard = (unsafe { GC_thread_is_registered() } == 0).then(ThreadRegisterGuard::new);
 	let drv_path = DrvPath::parse(&Value::eval(SYNTHETIC)?.to_string()?)?;
 	let checked = compare(&[drv_path])?;
@@ -202,7 +206,7 @@ fn synthetic_closure_matches_the_c_api() -> Result<()> {
 #[test_log::test]
 #[ignore = "set NIX_DRV_PARITY to space separated drv paths"]
 fn real_closures_match_the_c_api() -> Result<()> {
-	init_for_tests();
+	init_libraries();
 	let _guard = (unsafe { GC_thread_is_registered() } == 0).then(ThreadRegisterGuard::new);
 	let roots = std::env::var("NIX_DRV_PARITY")
 		.context("NIX_DRV_PARITY is not set")?

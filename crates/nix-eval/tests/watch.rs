@@ -1,33 +1,20 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, mpsc};
-use std::thread;
 
 use anyhow::Result;
 use nix_eval::watch::{ReadKind, SourceKind, WatchLog, WatchSet};
 use nix_eval::{
-	FetchSettings, FlakeLockFlags, FlakeReference, FlakeReferenceParseFlags, FlakeSettings,
-	init_libraries, nix_go,
+	FetchSettings, FlakeLockFlags, FlakeReference, FlakeReferenceParseFlags, FlakeSettings, nix_go,
 };
 use tempfile::TempDir;
+
+mod common;
 
 use ReadKind::{Contents, Existence, Listing, Tree};
 
 type Evaluated = (WatchSet, Result<String>);
 type SetMode = fn(&mut FlakeLockFlags) -> Result<()>;
-type Request = (String, SetMode, mpsc::Sender<Evaluated>);
-
-static EVALUATOR: LazyLock<mpsc::Sender<Request>> = LazyLock::new(|| {
-	let (requests, inbox) = mpsc::channel::<Request>();
-	thread::spawn(move || {
-		init_libraries();
-		for (url, set_mode, reply) in inbox {
-			let _ = reply.send(evaluate(&url, set_mode));
-		}
-	});
-	requests
-});
 
 struct Fixture {
 	dir: TempDir,
@@ -91,14 +78,6 @@ fn eval(url: &str) -> Evaluated {
 }
 
 fn eval_with(url: &str, set_mode: SetMode) -> Evaluated {
-	let (reply, evaluated) = mpsc::channel();
-	EVALUATOR
-		.send((url.to_owned(), set_mode, reply))
-		.expect("evaluator runs");
-	evaluated.recv().expect("evaluator replies")
-}
-
-fn evaluate(url: &str, set_mode: SetMode) -> Evaluated {
 	let log = WatchLog::new();
 	let result = (|| {
 		let fetch = FetchSettings::new();
@@ -128,6 +107,9 @@ fn expect(entries: &[(&str, ReadKind)]) -> BTreeMap<String, ReadKind> {
 
 #[test]
 fn file_read() -> Result<()> {
+	let Some(_store) = common::alone("file_read") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[("data/value", "one"), ("unused", "")]);
 	fixture.shell("builtins.readFile ./data/value");
 	let (set, value) = eval_path(&fixture.root());
@@ -149,6 +131,9 @@ fn file_read() -> Result<()> {
 
 #[test]
 fn import() -> Result<()> {
+	let Some(_store) = common::alone("import") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[
 		("dir/default.nix", "import ../other.nix"),
 		("other.nix", r#""imported""#),
@@ -170,6 +155,9 @@ fn import() -> Result<()> {
 
 #[test]
 fn read_dir_and_path_exists() -> Result<()> {
+	let Some(_store) = common::alone("read_dir_and_path_exists") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[("dir/a", ""), ("dir/b", "")]);
 	fixture.shell(
 		r#"if builtins.pathExists ./missing then "" else toString (builtins.attrNames (builtins.readDir ./dir))"#,
@@ -190,6 +178,9 @@ fn read_dir_and_path_exists() -> Result<()> {
 
 #[test]
 fn copied_sources() -> Result<()> {
+	let Some(_store) = common::alone("copied_sources") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[
 		("whole/nested/a", ""),
 		("filtered/kept", ""),
@@ -219,6 +210,9 @@ fn copied_sources() -> Result<()> {
 
 #[test]
 fn path_input() -> Result<()> {
+	let Some(_store) = common::alone("path_input") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[
 		(
 			"dep/flake.nix",
@@ -253,6 +247,9 @@ fn path_input() -> Result<()> {
 
 #[test]
 fn locked_path_input() -> Result<()> {
+	let Some(_store) = common::alone("locked_path_input") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[
 		(
 			"dep/flake.nix",
@@ -294,6 +291,9 @@ fn locked_path_input() -> Result<()> {
 
 #[test]
 fn relative_path_input() -> Result<()> {
+	let Some(_store) = common::alone("relative_path_input") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[
 		(
 			"dep/flake.nix",
@@ -323,6 +323,9 @@ fn relative_path_input() -> Result<()> {
 
 #[test]
 fn change_moves_the_set() -> Result<()> {
+	let Some(_store) = common::alone("change_moves_the_set") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[("choice.nix", "./a"), ("a", "first"), ("b", "second")]);
 	fixture.shell("builtins.readFile (import ./choice.nix)");
 	let (before, value) = eval_path(&fixture.root());
@@ -341,6 +344,9 @@ fn change_moves_the_set() -> Result<()> {
 
 #[test]
 fn failed_evaluation_keeps_reads() {
+	let Some(_store) = common::alone("failed_evaluation_keeps_reads") else {
+		return;
+	};
 	let fixture = Fixture::new(&[("broken.nix", "{")]);
 	fixture.shell("import ./broken.nix");
 	let (set, value) = eval_path(&fixture.root());
@@ -369,6 +375,9 @@ fn write_git_index(root: &Path, tracked: &[&str]) {
 
 #[test]
 fn git_tracked_and_untracked() -> Result<()> {
+	let Some(_store) = common::alone("git_tracked_and_untracked") else {
+		return Ok(());
+	};
 	let fixture = Fixture::new(&[
 		(".git/HEAD", "ref: refs/heads/main\n"),
 		(".git/config", "[core]\n\trepositoryformatversion = 0\n"),

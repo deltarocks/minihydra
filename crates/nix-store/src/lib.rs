@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr::null_mut;
 use std::slice;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use camino::{Utf8Path, Utf8PathBuf};
@@ -333,9 +333,18 @@ pub fn list_generations(profile_path: &str) -> Result<Vec<ProfileGeneration>> {
 		.collect())
 }
 
+static DEFAULT_STORE_URL: OnceLock<String> = OnceLock::new();
+
 static DEFAULT_STORE: LazyLock<Arc<Store>> = LazyLock::new(|| {
-	Arc::new(Store::open("auto").expect("opening the default store shouldn't fail"))
+	let url = DEFAULT_STORE_URL.get_or_init(|| "auto".to_owned());
+	Arc::new(Store::open(url).expect("opening the default store shouldn't fail"))
 });
+
+pub fn configure_default_store(url: &str) -> Result<()> {
+	DEFAULT_STORE_URL
+		.set(url.to_owned())
+		.map_err(|_| anyhow!("the default store is already configured or in use"))
+}
 
 pub fn default_store() -> Arc<Store> {
 	DEFAULT_STORE.clone()

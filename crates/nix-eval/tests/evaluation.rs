@@ -1,9 +1,11 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use nix_eval::{Value, init_libraries};
+use nix_eval::Value;
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber, info_span};
+
+mod common;
 
 #[derive(Clone, Default)]
 struct Names(Arc<Mutex<Vec<(&'static str, bool)>>>);
@@ -41,10 +43,9 @@ const DERIVATIONS: &str = r#"
 
 #[test]
 fn long_evaluations_show_what_they_instantiate() -> Result<()> {
-	unsafe { std::env::set_var("NIX_REMOTE", "dummy://?read-only=false") };
+	let store = common::OwnStore::open();
 	let names = Names::default();
 	tracing::subscriber::set_global_default(names.clone())?;
-	init_libraries();
 	let shown = || {
 		let spans = names.0.lock().expect("poison");
 		let shown = spans.iter().filter(|(name, _)| *name == "instantiating");
@@ -63,5 +64,11 @@ fn long_evaluations_show_what_they_instantiate() -> Result<()> {
 		DERIVATIONS.replace("counted", "later")
 	))?;
 	assert_eq!(shown(), [false], "one row, closed with its evaluation");
+
+	let written = std::fs::read_dir(store.dir())?
+		.filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+		.filter(|name| name.contains("-counted-") && name.ends_with(".drv"))
+		.count();
+	assert_eq!(written, 20, "the derivations are in the store of the test");
 	Ok(())
 }

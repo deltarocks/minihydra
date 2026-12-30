@@ -2,12 +2,14 @@ use std::fs::read_to_string;
 
 use anyhow::Result;
 use camino::Utf8Path;
-use nix_eval::{Measured, Value, init_libraries, interrupted};
+use nix_eval::{Measured, Value, interrupted};
 use serde_json::Value as Json;
+
+mod common;
 
 #[test]
 fn only_finished_evaluations_are_remembered() -> Result<()> {
-	init_libraries();
+	let _store = common::OwnStore::open();
 	let dir = tempfile::tempdir()?;
 	let dir = Utf8Path::from_path(dir.path()).expect("utf-8");
 	let recent = || -> Vec<Json> {

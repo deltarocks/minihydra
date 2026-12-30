@@ -15,7 +15,7 @@ pub use anyhow::Result;
 use nix_store::copy_nix_str;
 pub use nix_store::{
 	AddedFile, NixContext, NixErrorKind, PathInfo, ProfileGeneration, Store, StorePath,
-	get_setting, list_generations, set_setting,
+	configure_default_store, get_setting, list_generations, set_setting,
 };
 use tracing::{instrument, warn};
 
@@ -971,14 +971,16 @@ impl NativeFn {
 }
 
 #[cfg(test)]
-fn init_for_tests() {
-	static INIT: std::sync::Once = std::sync::Once::new();
-	INIT.call_once(init_libraries);
-}
+extern crate self as nix_eval;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
 
 #[test_log::test]
 fn test_input_override() -> Result<()> {
-	init_for_tests();
+	let Some(_store) = common::alone("test_input_override") else {
+		return Ok(());
+	};
 	let _guard = (unsafe { GC_thread_is_registered() } == 0).then(ThreadRegisterGuard::new);
 	let dir = tempfile::tempdir()?;
 	let flake = |name: &str, body: &str| -> Result<camino::Utf8PathBuf> {
@@ -1025,7 +1027,9 @@ fn test_input_override() -> Result<()> {
 
 #[test_log::test]
 fn test_native() -> Result<()> {
-	init_for_tests();
+	let Some(_store) = common::alone("test_native") else {
+		return Ok(());
+	};
 	NativeFn::new(
 		c"__uppercaseSuffix2",
 		c"make string uppercase and add suffix",

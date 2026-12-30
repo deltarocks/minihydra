@@ -3,10 +3,12 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
-use nix_eval::{Value, init_libraries};
+use nix_eval::Value;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
+
+mod common;
 
 #[derive(Default)]
 struct Text(String);
@@ -58,9 +60,9 @@ impl Subscriber for Capture {
 
 #[test]
 fn copying_sources_does_not_warn() -> Result<()> {
+	let _store = common::OwnStore::open();
 	let capture = Capture::default();
 	tracing::subscriber::set_global_default(capture.clone())?;
-	init_libraries();
 	let dir = tempfile::tempdir()?;
 	let mut paths = Vec::new();
 	for name in ["a.patch", "b.patch"] {

@@ -1,9 +1,11 @@
 use anyhow::Result;
-use nix_eval::{Value, configure_evaluator, init_libraries};
+use nix_eval::{Value, configure_default_store, configure_evaluator};
+
+mod common;
 
 #[test]
 fn pure_evaluator() -> Result<()> {
-	init_libraries();
+	let _store = common::OwnStore::open();
 	configure_evaluator(&[
 		(c"pure-eval", c"true"),
 		(c"allow-import-from-derivation", c"false"),
@@ -17,5 +19,6 @@ fn pure_evaluator() -> Result<()> {
 	.err();
 	assert!(format!("{:#}", import.expect("refused")).contains("allow-import-from-derivation"));
 	assert!(configure_evaluator(&[]).is_err());
+	assert!(configure_default_store("auto").is_err());
 	Ok(())
 }
