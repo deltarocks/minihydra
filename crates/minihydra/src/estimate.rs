@@ -461,14 +461,18 @@ impl ForecastRun<'_> {
 	}
 
 	pub async fn load(&self, fleet: &Fleet, drvs: impl IntoIterator<Item = &DrvPath>) {
-		let known: Vec<(&DrvPath, Option<NodeHistory>)> = stream::iter(drvs)
-			.map(|drv| async move { (drv, fleet.history.expected(&drv.pname()).await) })
+		let drvs: Vec<DrvPath> = drvs.into_iter().cloned().collect();
+		let known: Vec<(DrvPath, Option<NodeHistory>)> = stream::iter(drvs)
+			.map(|drv| async move {
+				let history = fleet.history.expected(&drv.pname()).await;
+				(drv, history)
+			})
 			.buffer_unordered(LOAD_CONCURRENCY)
 			.collect()
 			.await;
 		let mut state = self.forecast.lock();
 		for (drv, history) in known {
-			if let Some(build) = state.builds.get_mut(drv) {
+			if let Some(build) = state.builds.get_mut(&drv) {
 				build.history = history;
 			}
 		}
