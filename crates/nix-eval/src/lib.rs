@@ -51,6 +51,8 @@ mod evaluation;
 pub use nix_store::logging;
 #[doc(hidden)]
 pub mod macros;
+mod measure;
+pub use measure::{Measured, interrupted};
 
 #[doc(hidden)]
 pub mod __macro_support {
