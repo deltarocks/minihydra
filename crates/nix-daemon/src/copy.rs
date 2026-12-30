@@ -16,6 +16,7 @@ use tracing::field::Empty;
 use tracing::{debug, info_span, warn};
 
 use crate::factory::{StoreReadFactory, StoreWriteFactory};
+use crate::pace::Pace;
 use crate::path_info::PathInfo;
 use crate::single_flight::{Flight, FlightGuard, FlightWaiter, SingleFlight};
 use crate::span::try_in_span;
@@ -32,6 +33,7 @@ const PATH_PROGRESS_STEP: u64 = 1024 * 1024;
 struct Counting<R> {
 	inner: R,
 	counter: Arc<AtomicU64>,
+	path_counter: Arc<AtomicU64>,
 	#[cfg(feature = "progress")]
 	span: tracing::Span,
 	#[cfg(feature = "progress")]
@@ -52,6 +54,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Counting<R> {
 			let read = buf.filled().len().saturating_sub(before);
 			if read != 0 {
 				self.counter.fetch_add(read as u64, Ordering::Relaxed);
+				self.path_counter.fetch_add(read as u64, Ordering::Relaxed);
 				#[cfg(feature = "progress")]
 				{
 					use goodlog_progress::SpanExt as _;
@@ -93,6 +96,8 @@ pub enum CopyEvent<'a> {
 	/// path would otherwise sit at zero for its whole duration and look wegded.
 	Transferred {
 		bytes: u64,
+		/// Time left at the current speed, once that is known.
+		left: Option<Duration>,
 	},
 	/// A planned path that a concurrent copy delivered instead. These bytes were planned but will never be
 	/// counted in [`CopyEvent::Transferred`].
@@ -349,6 +354,28 @@ async fn open_pair<S: StoreReadFactory, D: StoreWriteFactory>(
 	Ok((reader, writer))
 }
 
+struct Moving {
+	size: u64,
+	moved: Arc<AtomicU64>,
+	pace: Pace,
+	#[cfg(feature = "progress")]
+	span: tracing::Span,
+}
+
+impl Moving {
+	fn left(&mut self) -> Option<Duration> {
+		let left = self
+			.pace
+			.left(self.moved.load(Ordering::Relaxed), self.size);
+		#[cfg(feature = "progress")]
+		{
+			use goodlog_progress::{SpanExt as _, TimeLeft};
+			self.span.pb_set_time_left(left.map(TimeLeft::new));
+		}
+		left
+	}
+}
+
 enum Launched<'a, R, W> {
 	Mine {
 		path: &'a StorePath,
@@ -430,7 +457,9 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 	let transferred = Arc::new(AtomicU64::new(0));
 	let mut ticker = tokio::time::interval(PROGRESS_EVERY);
 	ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-	let mut reported = 0u64;
+	let mut pace = Pace::default();
+	let mut moving: HashMap<&StorePath, Moving> = HashMap::new();
+	let mut expected = plan.bytes();
 
 	loop {
 		// A claim is only ever taken with a transfer pair already in hand, so a claim always means
@@ -458,6 +487,7 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 					}
 					Claimed::Done => {
 						idle.push((reader, writer));
+						expected = expected.saturating_sub(info.nar_size);
 						on_event(CopyEvent::Deduplicated {
 							bytes: info.nar_size,
 						});
@@ -498,6 +528,17 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 			#[cfg(feature = "progress")]
 			let path_span = span.clone();
 			let counter = transferred.clone();
+			let path_counter = Arc::new(AtomicU64::new(0));
+			moving.insert(
+				path,
+				Moving {
+					size: info.nar_size,
+					moved: path_counter.clone(),
+					pace: Pace::default(),
+					#[cfg(feature = "progress")]
+					span: span.clone(),
+				},
+			);
 			in_flight.push(Box::pin(async move {
 				let result = try_in_span(span, async {
 					let nar = reader
@@ -507,6 +548,7 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 					let nar = Counting {
 						inner: nar,
 						counter,
+						path_counter,
 						#[cfg(feature = "progress")]
 						span: path_span.clone(),
 						#[cfg(feature = "progress")]
@@ -564,11 +606,10 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 				biased;
 				done = in_flight.next() => break done.expect("in flight is not empty"),
 				_ = ticker.tick() => {
-					let now = transferred.load(Ordering::Relaxed);
-					if now != reported {
-						reported = now;
-						on_event(CopyEvent::Transferred { bytes: now });
-					}
+					let bytes = transferred.load(Ordering::Relaxed);
+					let slowest = moving.values_mut().filter_map(Moving::left).max();
+					let left = pace.left(bytes, expected).max(slowest);
+					on_event(CopyEvent::Transferred { bytes, left });
 				}
 			}
 		};
@@ -579,6 +620,7 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 				writer,
 				result,
 			} => {
+				moving.remove(path);
 				result?;
 				idle.push((reader, writer));
 				path
@@ -588,6 +630,7 @@ pub async fn copy_closure_parallel<S: StoreReadFactory, D: StoreWriteFactory>(
 				arrived: true,
 			} => {
 				debug!("{path} arrived through another copy");
+				expected = expected.saturating_sub(plan.missing[path].nar_size);
 				on_event(CopyEvent::Deduplicated {
 					bytes: plan.missing[path].nar_size,
 				});

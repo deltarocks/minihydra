@@ -18,6 +18,7 @@ mod generated {
 	include!(concat!(env!("OUT_DIR"), "/daemon/mod.rs"));
 }
 mod log;
+mod pace;
 mod path_info;
 mod pds {
 	pub use pds_bytes_runtime::*;

@@ -194,11 +194,16 @@ pub async fn reporting<
 				progress.pb_set_message(&format!("{}/{total} paths", index + 1));
 				let _ = (index, total);
 			}
-			CopyEvent::Transferred { bytes } => {
+			CopyEvent::Transferred { bytes, left } => {
 				moved_in.store(bytes, Ordering::Relaxed);
 				#[cfg(feature = "progress")]
-				progress.pb_set_position(bytes);
-				let _ = bytes;
+				{
+					progress.pb_set_position(bytes);
+					let left = left.map(goodlog_progress::TimeLeft::new);
+					progress.pb_set_time_left(left);
+					progress.pb_set_total_time_left(left);
+				}
+				let _ = left;
 			}
 			CopyEvent::Deduplicated { bytes } => {
 				deduplicated += bytes;
