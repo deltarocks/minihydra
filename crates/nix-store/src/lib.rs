@@ -226,9 +226,9 @@ impl NixContext {
 	pub fn run_in_context<T>(&mut self, f: impl FnOnce(*mut c_context) -> T) -> Result<T> {
 		self.clean_err();
 		let o = f(self.0);
-		self.bail_if_error()?;
+		let result = self.bail_if_error();
 		self.clean_err();
-		Ok(o)
+		result.map(|()| o)
 	}
 }
 
