@@ -143,8 +143,9 @@ impl History {
 		self.entries
 			.lock()
 			.expect("poison")
-			.insert(pname.clone(), loaded.clone());
-		loaded
+			.entry(pname.clone())
+			.or_insert(loaded)
+			.clone()
 	}
 
 	pub async fn record(&self, stats: &BuildStats) {
@@ -214,8 +215,13 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-	use super::{NodeHistory, PhaseHistory, RecentBuild, merge_phases};
-	use crate::stats::PhaseStats;
+	use std::pin::pin;
+
+	use futures::poll;
+
+	use super::{History, NodeHistory, PhaseHistory, RecentBuild, merge_phases};
+	use crate::stats::{BuildStats, PhaseStats};
+	use crate::testing::drv;
 
 	fn stats(phases: &[(&str, f64)]) -> Vec<PhaseStats> {
 		phases
@@ -225,6 +231,35 @@ mod tests {
 				secs: *secs,
 			})
 			.collect()
+	}
+
+	#[tokio::test]
+	async fn a_build_recorded_during_a_lookup_is_kept() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let history = History::open(Some(dir.path().to_path_buf().try_into().expect("utf-8")));
+		for package in 0..50 {
+			let drv_path = drv(&format!("package{package}-1"));
+			let pname = drv_path.pname();
+			let mut lookup = pin!(history.expected(&pname));
+			if poll!(lookup.as_mut()).is_ready() {
+				continue;
+			}
+			history
+				.record(&BuildStats {
+					name: "package".to_owned(),
+					drv_path,
+					system: "x86_64-linux".to_owned(),
+					builder: "b0".to_owned(),
+					wall_secs: 5.0,
+					cpu_user_secs: None,
+					cpu_system_secs: None,
+					times_built: 1,
+					phases: Vec::new(),
+				})
+				.await;
+			lookup.await;
+			assert!(history.expected(&pname).await.is_some(), "{pname}");
+		}
 	}
 
 	#[test]
