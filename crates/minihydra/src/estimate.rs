@@ -19,7 +19,7 @@ use crate::pool::BuilderId;
 
 mod simulate;
 
-use simulate::{Delivery, Machine, Path, Snapshot, Spread, Work, running_left, simulate};
+use simulate::{Answer, Delivery, Machine, Path, Snapshot, Spread, Work, simulate};
 
 const EVERY: Duration = Duration::from_secs(2);
 const LOAD_CONCURRENCY: usize = 32;
@@ -73,6 +73,12 @@ struct RunState {
 
 /// A run, and how many of its builds had no history when the calculation started.
 type Judged = (u64, Option<usize>);
+
+struct Question {
+	snapshot: Snapshot,
+	runs: Vec<Judged>,
+	builds: Vec<DrvPath>,
+}
 
 #[derive(Default)]
 struct State {
@@ -180,7 +186,7 @@ impl Forecast {
 		state.runs.values().map(first).collect()
 	}
 
-	fn snapshot(&self, fleet: &Fleet) -> (Snapshot, Vec<Judged>) {
+	fn snapshot(&self, fleet: &Fleet) -> Question {
 		let state = self.lock();
 		let members = fleet.builders.view();
 		let machine_of: HashMap<BuilderId, usize> = members
@@ -333,20 +339,21 @@ impl Forecast {
 			.filter_map(|(_, build)| build.history.as_ref())
 			.map(|known| known.wall_secs)
 			.collect();
-		(
-			Snapshot {
+		Question {
+			snapshot: Snapshot {
 				paths,
 				machines,
 				builds,
 				works,
 				typical,
 			},
-			state
+			runs: state
 				.runs
 				.iter()
 				.map(|(id, run)| (*id, state.unknown(run)))
 				.collect(),
-		)
+			builds: open.iter().map(|(drv, _)| (*drv).clone()).collect(),
+		}
 	}
 
 	async fn calculate(&self, fleet: &Fleet, now: bool) {
@@ -354,24 +361,27 @@ impl Forecast {
 		if !now && calculated.is_some_and(|at| at.elapsed() < EVERY / 2) {
 			return;
 		}
-		let (snapshot, runs) = self.snapshot(fleet);
+		let Question {
+			snapshot,
+			runs,
+			builds,
+		} = self.snapshot(fleet);
 		let at = Instant::now();
-		let spreads = match spawn_blocking(move || simulate(&snapshot)).await {
-			Ok(spreads) => spreads,
+		let answer = match spawn_blocking(move || simulate(&snapshot)).await {
+			Ok(answer) => answer,
 			Err(e) => {
 				warn!("estimating the time left: {e}");
 				return;
 			}
 		};
-		self.apply(fleet, at, runs.into_iter().zip(spreads).collect());
+		self.apply(at, &runs, &builds, answer);
 		*calculated = Some(Instant::now());
 	}
 
-	fn apply(&self, fleet: &Fleet, at: Instant, spreads: Vec<(Judged, Option<Spread>)>) {
+	fn apply(&self, at: Instant, judged: &[Judged], drvs: &[DrvPath], answer: Answer) {
 		let mut state = self.lock();
-		let State { runs, builds, .. } = &mut *state;
-		for ((id, unknown), spread) in spreads {
-			let Some(run) = runs.get_mut(&id) else {
+		for ((id, unknown), spread) in judged.iter().zip(answer.works) {
+			let Some(run) = state.runs.get_mut(id) else {
 				continue;
 			};
 			let spread = spread.filter(|spread| unknown.is_some() && spread.likely >= 1.0);
@@ -390,12 +400,11 @@ impl Forecast {
 				});
 			}
 		}
-		for build in builds.values() {
-			let (Some(running), Some(known)) = (&build.running, &build.history) else {
+		for (index, left) in answer.running {
+			let build = state.builds.get(&drvs[index]);
+			let Some(running) = build.and_then(|build| build.running.as_ref()) else {
 				continue;
 			};
-			let times = known.wall_secs_on(&fleet.builders.name(running.builder));
-			let left = running_left(&times, running.since.elapsed().as_secs_f64());
 			let longer_than_usual = Spread {
 				low: 0.0,
 				likely: 0.0,

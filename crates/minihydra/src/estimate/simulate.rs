@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-pub(crate) const ROUNDS: u64 = 50;
+const ROUNDS: u64 = 50;
 
 pub(crate) struct Path {
 	pub bytes: u64,
@@ -95,14 +95,24 @@ fn time_left(times: &[f64], elapsed: f64, seed: u64, round: u64) -> Option<f64> 
 	choose(&longer, seed, round).map(|time| time - elapsed)
 }
 
-pub(crate) fn running_left(times: &[f64], elapsed: f64) -> Option<Spread> {
-	Spread::of(
-		times
-			.iter()
-			.filter(|time| **time > elapsed)
-			.map(|time| time - elapsed)
+/// The time left of a running build with known build times, from the same choices as the works.
+/// `None` when it runs longer than any of them.
+fn running_left(build: &Build) -> Option<Option<Spread>> {
+	let running = build.running.as_ref()?;
+	let (_, times) = build
+		.times
+		.iter()
+		.find(|(machine, times)| *machine == running.machine && !times.is_empty())?;
+	Some(Spread::of(
+		(0..ROUNDS)
+			.filter_map(|round| time_left(times, running.elapsed, build.seed, round))
 			.collect(),
-	)
+	))
+}
+
+pub(crate) struct Answer {
+	pub works: Vec<Option<Spread>>,
+	pub running: Vec<(usize, Option<Spread>)>,
 }
 
 fn millis(secs: f64) -> u64 {
@@ -274,7 +284,7 @@ fn play(snapshot: &Snapshot, dependents: &[Vec<usize>], round: u64) -> Vec<f64> 
 
 /// Plays the rest of the builds forward, each time with other known build times, and returns when
 /// each work ends.
-pub(crate) fn simulate(snapshot: &Snapshot) -> Vec<Option<Spread>> {
+pub(crate) fn simulate(snapshot: &Snapshot) -> Answer {
 	let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); snapshot.builds.len()];
 	for (index, build) in snapshot.builds.iter().enumerate() {
 		for dependency in &build.dependencies {
@@ -287,12 +297,20 @@ pub(crate) fn simulate(snapshot: &Snapshot) -> Vec<Option<Spread>> {
 			ends[work].push(end);
 		}
 	}
-	ends.into_iter().map(Spread::of).collect()
+	Answer {
+		works: ends.into_iter().map(Spread::of).collect(),
+		running: snapshot
+			.builds
+			.iter()
+			.enumerate()
+			.filter_map(|(index, build)| Some((index, running_left(build)?)))
+			.collect(),
+	}
 }
 
 #[cfg(test)]
 mod tests {
-	use super::{Build, Delivery, Machine, Path, Running, Snapshot, Work, running_left, simulate};
+	use super::{Build, Delivery, Machine, Path, Running, Snapshot, Work, simulate};
 
 	fn build(seed: u64, dependencies: &[usize], times: &[f64]) -> Build {
 		Build {
@@ -323,7 +341,10 @@ mod tests {
 	}
 
 	fn likely(snapshot: &Snapshot) -> f64 {
-		simulate(snapshot)[0].expect("an estimate").likely.round()
+		simulate(snapshot).works[0]
+			.expect("an estimate")
+			.likely
+			.round()
 	}
 
 	#[test]
@@ -400,16 +421,31 @@ mod tests {
 	#[test]
 	fn unlike_builds_make_a_range() {
 		let builds = vec![build(7, &[], &[10.0, 20.0, 30.0, 40.0])];
-		let spread = simulate(&snapshot(1, builds))[0].expect("an estimate");
+		let spread = simulate(&snapshot(1, builds)).works[0].expect("an estimate");
 		assert!(spread.low < spread.high, "{spread:?}");
+	}
+
+	fn running(times: &[f64], elapsed: f64) -> Snapshot {
+		let mut build = build(1, &[], times);
+		build.running = Some(Running {
+			machine: 0,
+			elapsed,
+		});
+		snapshot(1, vec![build])
 	}
 
 	#[test]
 	fn a_build_longer_than_any_known_one_has_no_time_left() {
-		assert_eq!(running_left(&[10.0, 20.0], 25.0), None);
-		assert_eq!(
-			running_left(&[10.0, 20.0], 15.0).map(|left| left.likely),
-			Some(5.0)
-		);
+		let answer = simulate(&running(&[10.0, 20.0], 25.0));
+		assert_eq!(answer.running, [(0, None)]);
+	}
+
+	#[test]
+	fn a_host_waiting_for_one_build_has_as_much_time_left_as_the_build() {
+		for elapsed in [0.0, 24.0, 50.0] {
+			let answer = simulate(&running(&[20.0, 45.0, 80.0], elapsed));
+			assert!(answer.running[0].1.is_some());
+			assert_eq!(answer.running[0].1, answer.works[0], "after {elapsed} s");
+		}
 	}
 }
