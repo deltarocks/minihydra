@@ -35,7 +35,9 @@
             withStaticArchives = true;
           }
         );
+        nixComponents2Musl = final.pkgsStatic.nixComponents2;
       };
+      staticLinking = import ./nix/static-linking.nix;
     in
     inputs.flake-parts.lib.mkFlake
       {
@@ -47,6 +49,8 @@
           nixosModules.default = import ./nix/minihydra-shell.nix { inherit (inputs) self; };
 
           overlays.nixComponents = nixComponentsOverlay;
+
+          lib = { inherit staticLinking; };
 
           # Used to test nix-eval bindings
           testData = {
@@ -69,9 +73,12 @@
             ...
           }:
           let
-            rust = (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
-              enableLibsecret = false;
-            };
+            rustFor =
+              pkgs:
+              (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
+                enableLibsecret = false;
+              };
+            rust = rustFor pkgs;
             craneLib = (inputs.crane.mkLib pkgs).overrideToolchain rust;
             nixLibraries = with pkgs.nixComponents2Static; [
               nix-expr-c
@@ -102,6 +109,17 @@
               doCheck = false;
               meta.mainProgram = "minihydra-shell";
             };
+            static = staticLinking pkgs;
+            staticCraneLib = (inputs.crane.mkLib pkgs.pkgsStatic).overrideToolchain rustFor;
+            staticArgs = shellArgs // {
+              pname = "minihydra-shell-static";
+              nativeBuildInputs = [
+                pkgs.pkgsStatic.buildPackages.pkg-config
+                pkgs.pkgsStatic.buildPackages.rustPlatform.bindgenHook
+              ];
+              buildInputs = static.libraries;
+              env = shellArgs.env // static.env;
+            };
             treefmt = (inputs.treefmt-nix.lib.evalModule pkgs ./treefmt.nix).config.build;
           in
           {
@@ -116,6 +134,19 @@
               shellArgs // { cargoArtifacts = craneLib.buildDepsOnly shellArgs; }
             );
             checks.formatting = treefmt.check inputs.self;
+            checks.static = staticCraneLib.buildPackage (
+              staticArgs
+              // {
+                cargoArtifacts = staticCraneLib.buildDepsOnly staticArgs;
+                postInstall = ''
+                  if $READELF --program-headers $out/bin/minihydra-shell | grep INTERP; then
+                    exit 1
+                  fi
+                  $NM $out/bin/minihydra-shell | grep ' T mi_malloc$'
+                '';
+                dontStrip = true;
+              }
+            );
             shelly.shells.default = {
               factory = craneLib.devShell;
               packages = with pkgs; [
