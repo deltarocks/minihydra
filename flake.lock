@@ -101,10 +101,10 @@
         "nixpkgs-regression": "nixpkgs-regression"
       },
       "locked": {
-        "lastModified": 1798596009,
+        "lastModified": 1798731298,
         "owner": "deltarocks",
         "repo": "nix",
-        "rev": "4b349f8eb87446ba3936eef4d00e6e1c536844f5",
+        "rev": "50eb815389f4e1ba555b87899472f23c6d8852fb",
         "type": "github"
       },
       "original": {
