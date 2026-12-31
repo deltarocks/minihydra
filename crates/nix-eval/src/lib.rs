@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_uint, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, LazyLock, Once, OnceLock};
+use std::time::Duration;
 use std::{array, fmt, slice};
 
 use anyhow::{Context, anyhow, bail};
@@ -96,6 +98,14 @@ pub mod nix_cxx {
 		);
 
 		fn on_eval_worker() -> bool;
+
+		type EvalState;
+		#[allow(clippy::missing_safety_doc)]
+		unsafe fn shut_down_executor(state: *mut EvalState);
+		fn stop_at_exit();
+	}
+	extern "Rust" {
+		fn stop_evaluator_at_exit();
 	}
 }
 
@@ -222,6 +232,9 @@ impl GlobalState {
 			evaluation::counting::ffi::count_derivations(state.0.cast());
 		}
 
+		// Registered after the destructors of nix's statics, so it runs before them.
+		nix_cxx::stop_at_exit();
+
 		Ok(Self { store, state })
 	}
 }
@@ -236,6 +249,35 @@ pub fn configure_evaluator(settings: &[(&'static CStr, &'static CStr)]) -> Resul
 
 static GLOBAL_STATE: LazyLock<GlobalState> =
 	LazyLock::new(|| GlobalState::new().expect("global state init shouldn't fail"));
+
+/// Interrupts what nix still evaluates on its worker threads, and waits for them to end. Does nothing
+/// if nothing was evaluated, or if it was called before. Nothing can be evaluated afterwards.
+///
+/// Nix notices the interruption only at some steps, such as when it needs a value that another thread
+/// computes, and not inside a primop. So this can take a while, and must not be called from a primop.
+///
+/// The same happens by itself when the process exits, except that it then waits for 5 seconds at most.
+pub fn stop_evaluator() {
+	static STOPPED: Once = Once::new();
+	if let Some(global) = LazyLock::get(&GLOBAL_STATE) {
+		STOPPED.call_once(|| unsafe { nix_cxx::shut_down_executor(global.state.0.cast()) });
+	}
+}
+
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// Suspended fibers must not be left to the destructors of nix's statics, which abort on them. They
+/// are gone as soon as the shutdown begins, so a stuck worker doesn't have to keep the process.
+fn stop_evaluator_at_exit() {
+	let (stopped, done) = channel::<()>();
+	let stopping = std::thread::Builder::new().spawn(move || {
+		stop_evaluator();
+		drop(stopped);
+	});
+	if stopping.is_ok() {
+		let _ = done.recv_timeout(EXIT_GRACE);
+	}
+}
 
 pub(crate) fn with_default_context<T>(
 	f: impl FnOnce(*mut c_context, *mut c_eval_state) -> T,

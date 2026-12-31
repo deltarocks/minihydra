@@ -11,3 +11,5 @@ void set_lock_flags_use_registries(nix_flake_lock_flags *flags,
 }
 
 bool on_eval_worker();
+void shut_down_executor(EvalState *state);
+void stop_at_exit();

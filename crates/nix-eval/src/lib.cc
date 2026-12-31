@@ -3,8 +3,11 @@
 #include <nix/expr/eval.hh>
 #include <nix/expr/parallel-eval.hh>
 #include <nix/fetchers/fetch-settings.hh>
+#include <nix_api_expr_internal.h>
 #include <nix_api_fetchers.h>
 #include <nix_api_flake_internal.hh>
+
+#include <cstdlib>
 
 struct nix_fetchers_settings {
   nix::ref<nix::fetchers::Settings> settings;
@@ -25,3 +28,9 @@ void set_lock_flags_use_registries(nix_flake_lock_flags *flags,
 }
 
 bool on_eval_worker() { return nix::Executor::amWorkerThread; }
+
+void shut_down_executor(EvalState *state) {
+  state->state.executor->shutdown();
+}
+
+void stop_at_exit() { std::atexit(stop_evaluator_at_exit); }

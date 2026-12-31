@@ -11,6 +11,7 @@ use camino::Utf8Path;
 use nix_eval::{
 	Measured, NativeFn, ThreadRegisterGuard, Value, await_in_nix, configure_evaluator, gc_now,
 	gc_register_my_thread, gc_unregister_my_thread, init_tokio_for_nix, set_setting,
+	stop_evaluator,
 };
 use tokio::runtime::Builder;
 
@@ -250,4 +251,72 @@ fn derivations_of_all_threads_count_for_their_evaluation() -> Result<()> {
 		.collect();
 	assert_eq!(counted, expected);
 	Ok(())
+}
+
+/// Leaves fibers suspended until `busy` is done, and reports an error in the meantime.
+fn fail_while_others_wait(busy: &str) {
+	set_setting(c"extra-experimental-features", c"parallel-eval").expect("setting");
+	configure_evaluator(&[(c"eval-cores", c"8")]).expect("configure");
+	primop(c"__begin", |_| {
+		SLOW_STARTED.open();
+		Ok(0)
+	});
+	primop(c"__afterBegin", |_| {
+		SLOW_STARTED.wait();
+		Ok(0)
+	});
+	primop(c"__soon", |_| {
+		SLOW_STARTED.wait();
+		sleep(Duration::from_millis(300));
+		Ok(0)
+	});
+	primop(c"__stuck", |_| {
+		loop {
+			sleep(Duration::from_secs(60));
+		}
+	});
+	let error = Value::eval(&format!(
+		r#"
+		let
+			shared = builtins.seq (builtins.begin null) ({busy});
+			waiting = i: builtins.seq (builtins.afterBegin i) (shared + i);
+		in
+		builtins.parallel ([ shared ] ++ builtins.genList waiting 20)
+			(builtins.seq (builtins.soon null) (throw "expected"))
+		"#
+	));
+	assert!(format!("{:#}", error.err().expect("throws")).contains("expected"));
+}
+
+const LONG: &str = "let many = f: builtins.foldl' (a: b: a + f b) 0 (builtins.genList (i: i) 10000); \
+	in many (_: many (_: many (i: builtins.stringLength (builtins.toJSON i))))";
+
+#[test]
+fn a_stopped_evaluator_lets_the_process_exit() {
+	let name = "a_stopped_evaluator_lets_the_process_exit";
+	let Some(_store) = common::alone(name) else {
+		return;
+	};
+	stop_evaluator();
+	fail_while_others_wait(LONG);
+	stop_evaluator();
+	stop_evaluator();
+}
+
+#[test]
+fn the_process_can_exit_without_stopping_the_evaluator() {
+	let name = "the_process_can_exit_without_stopping_the_evaluator";
+	let Some(_store) = common::alone(name) else {
+		return;
+	};
+	fail_while_others_wait(LONG);
+}
+
+#[test]
+fn a_stuck_primop_does_not_keep_the_process() {
+	let name = "a_stuck_primop_does_not_keep_the_process";
+	let Some(_store) = common::alone(name) else {
+		return;
+	};
+	fail_while_others_wait("builtins.stuck null");
 }
