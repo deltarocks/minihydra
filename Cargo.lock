@@ -3475,6 +3475,7 @@ dependencies = [
  "goodlog-progress",
  "hex",
  "itertools",
+ "libc",
  "nix-drv",
  "nix-store",
  "nix-store-path",

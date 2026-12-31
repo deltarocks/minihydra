@@ -56,8 +56,18 @@ fn make_writable(dir: &Path) {
 }
 
 #[allow(dead_code)]
+fn no_core_dumps() {
+	let none = libc::rlimit {
+		rlim_cur: 0,
+		rlim_max: 0,
+	};
+	assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &none) }, 0);
+}
+
+#[allow(dead_code)]
 pub fn alone(test: &str) -> Option<OwnStore> {
 	if let Some(ran) = var_os(ALONE) {
+		no_core_dumps();
 		write(ran, "").expect("write marker");
 		return Some(OwnStore::open());
 	}
