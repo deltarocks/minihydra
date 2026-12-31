@@ -49,15 +49,20 @@ fn link_nix(package: &str) -> Vec<PathBuf> {
 		} else if flag.starts_with('/') {
 			let file = Path::new(&flag);
 			let dir = file.parent().expect("library file has parent");
-			let lib = file
+			let name = file
 				.file_name()
 				.and_then(|name| name.to_str())
 				.and_then(|name| name.strip_prefix("lib"))
-				.and_then(|name| name.split_once(".so"))
-				.map(|(lib, _)| lib)
 				.unwrap_or_else(|| panic!("unsupported library path {flag}"));
+			let lib = if let Some(lib) = name.strip_suffix(".a") {
+				format!("static:-bundle={lib}")
+			} else if let Some((lib, _)) = name.split_once(".so") {
+				lib.to_owned()
+			} else {
+				panic!("unsupported library path {flag}")
+			};
 			println!("cargo:rustc-link-search=native={}", dir.display());
-			libs.push(lib.to_owned());
+			libs.push(lib);
 		}
 	}
 	let mut seen = HashSet::new();
