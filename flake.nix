@@ -35,7 +35,19 @@
             withStaticArchives = true;
           }
         );
-        nixComponents2Musl = final.pkgsStatic.nixComponents2;
+        nixComponents2Musl = final.pkgsStatic.nixComponents2.overrideScope (
+          _: _: {
+            # https://github.com/BLAKE3-team/BLAKE3/blob/1.8.9/src/ffi_neon.rs#L36-L39
+            libblake3 = final.pkgsStatic.libblake3.overrideAttrs (prev: {
+              env = prev.env or { } // {
+                NIX_CFLAGS_COMPILE = toString [
+                  (prev.env.NIX_CFLAGS_COMPILE or "")
+                  "-Dblake3_compress_in_place_portable=blake3_c_compress_in_place_portable"
+                ];
+              };
+            });
+          }
+        );
       };
       staticLinking = import ./nix/static-linking.nix;
     in
