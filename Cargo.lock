@@ -4655,9 +4655,9 @@ dependencies = [
 
 [[package]]
 name = "remowt-client"
-version = "0.2.6"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6223ac4ff11e3e9dea13a2ed90151f24ac7a4b8e99ae3495541913724b9b996"
+checksum = "36f5c27825a4f6fdc42fc50511a4312446da7f2359469c16994877e9a6778aad"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4684,9 +4684,9 @@ dependencies = [
 
 [[package]]
 name = "remowt-endpoints"
-version = "0.2.6"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a952324527c90ef1bc06bd7e479f807b89a8104f139a311dac955967e0710a8a"
+checksum = "b17f4d473442d1f5a2b6e4c846870854a8063ecec30e99c7f5084bef39a45d6c"
 dependencies = [
  "bifrostlink",
  "camino",
@@ -4703,9 +4703,9 @@ dependencies = [
 
 [[package]]
 name = "remowt-link-shared"
-version = "0.3.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "32bcfbf3bb306267ec09a97d22d6e45915d43cec45a13b8dd3d938976234486b"
+checksum = "e562f77ebdb7203aff8e2fc482d2d8150e42ca065af5f8dcac613153700d535a"
 dependencies = [
  "anyhow",
  "bifrostlink",
@@ -4722,6 +4722,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.27",
  "tokio",
  "tracing",
@@ -4730,13 +4731,13 @@ dependencies = [
 
 [[package]]
 name = "remowt-ui"
-version = "0.2.5"
+version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "515c5137061aa212c64846ca970e717677670b4e9b0e37403bcae32511f0108e"
+checksum = "1d87dc8c1ba5f996d312c548917aa798092146ba839bda64d06a53dd115b896b"
 dependencies = [
  "cosmic-text",
  "kbvm",
- "nix 0.31.4",
+ "nix 0.32.0",
  "thiserror 2.0.27",
  "tracing",
  "wayland-client",
@@ -4746,9 +4747,9 @@ dependencies = [
 
 [[package]]
 name = "remowt-ui-prompt"
-version = "0.3.1"
+version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34e8fb966411ee0599e136efc43c583b12fefb562e4953ad502f7c8f8824de33"
+checksum = "372fd938e887e0d2bf4633fc5b431585846f75456a21d3de6da516ad8fc46b78"
 dependencies = [
  "bifrostlink",
  "goodlog-prompt",

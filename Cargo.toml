@@ -24,8 +24,8 @@ pds2-build = "0.1.2"
 pds2-specializer-bytes = "0.3.6"
 pds2-specializer-generic = "0.3.6"
 pds2-specializer-protodef = "0.3.6"
-remowt-client = "0.2.0"
-remowt-endpoints = "0.2.0"
+remowt-client = "0.4.2"
+remowt-endpoints = "0.4.1"
 
 anyhow = "1.0"
 async-compression = { version = "0.4", features = ["brotli", "bzip2", "tokio", "xz", "zstd"] }
